@@ -26,8 +26,18 @@ get battery %, solar/battery telemetry and automatic recovery after a flat night
 - **Powers the kit.** The charger's system output feeds the XIAO's 5V pin through an ideal diode
   (LM66100). That diode stops the XIAO's USB port from back-feeding the charger.
 - **Input protection.** Reverse-polarity P-FET, 24 V TVS diode, 10 V gate zener.
-- **Temperature limit.** A 10 kΩ NTC on the board stops charging below 0 °C and when hot.
-  It measures the board, not the cells.
+- **Temperature limit.** A 10 kΩ NTC on the board controls charging by temperature (the
+  charger's standard JEITA profile). It measures the board, not the cells:
+
+  | Board temperature | Charging |
+  |---|---|
+  | below 0 °C | stopped (restarts at ~3 °C) |
+  | 0–10 °C | 20 % of the set current |
+  | 10–45 °C | normal, to 4.2 V |
+  | 45–60 °C | full current, but only to 3.8 V |
+  | above 60 °C | stopped |
+
+  The node keeps running from the battery at any temperature; only charging stops.
 - **Extras.** An I2C header for sensors, a GPS header, a WAKE button, and an optional charge LED.
 
 ## Specifications
@@ -39,7 +49,9 @@ get battery %, solar/battery telemetry and automatic recovery after a flat night
 | Recommended panels | 5–6 V up to "12 V" panels (open-circuit voltage ≤ ~21–22 V) |
 | Input current limit | ~1.45 A (set by resistors on ILIM_HIZ) |
 | Battery | 1 cell (1S) Li-ion, up to 4 in parallel, 4.2 V charge voltage |
-| Charge current | 1 A default (set by the PROG resistor; firmware can change it) |
+| Charge current | 1.5 A total with the solar firmware (1 A from the PROG resistor alone) |
+| Idle current | ~12 mA at 4 V (measured), short ~130 mA bursts when transmitting |
+| Runtime without sun | ~11 days on 4 × 1500 mAh cells at a pessimistic 20 mA average |
 | Charger I2C address | 0x6B (fixed) |
 | Kit connection | 2 × 1×7 female headers, 2.54 mm pitch, rows 15.24 mm apart |
 
@@ -175,6 +187,7 @@ Do these in order and stop at the first surprise:
   hasn't been measured.
 - Current draw while the firmware waits for sun after a low-battery shutdown hasn't been measured.
 - The NTC sits on the board, not on the cells, so it measures board temperature.
+- Charging at the full 1.5 A hasn't been measured yet (only ~0.6 A into a nearly full cell).
 - The XIAO sees its 5V pin as "USB connected" all the time. The solar firmware uses the charger's
   power-good signal instead; other firmware will think it is always on USB power.
 - Stock KiCad footprints and the imported LCSC footprints were checked for pin order, not

@@ -386,6 +386,7 @@ static void testMeshtasticAdapter()
     CHECK_EQ(chip.regs[0x10] & 0x07, 0);
     CHECK_EQ(chip.regs[0x15] & 0x01, 1);
     CHECK_EQ(chip.regs[0x2E], 0xD0);
+    CHECK_EQ(chip.get16(0x03), BQ25798_CHARGE_CURRENT_MA ? BQ25798_CHARGE_CURRENT_MA / 10 : 100); // 1.5 A default, 0 = PROG
     CHECK_EQ(notifyDeepSleep.observers.size(), 1);
 
     SECTION("adapter: readings");

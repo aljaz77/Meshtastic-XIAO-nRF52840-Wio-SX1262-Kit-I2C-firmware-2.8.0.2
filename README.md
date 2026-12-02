@@ -132,7 +132,7 @@ PCB.
 | ------- | ------- |
 | **Battery reporting** | Battery voltage, %, *charging* and *external power* in the Meshtastic app come from the BQ25798's 1 mV ADC instead of the XIAO's resistor divider. "External power" means the panel is delivering usable power (the chip's *power good*), not just any voltage. |
 | **MPPT on** | The chip tracks the panel's best operating point, so you get the most charge out of a weak or partly shaded panel. |
-| **Safe defaults** | Charge voltage, charge current and input limits stay at what your **PROG resistor** sets in hardware, unless you override them (see below). The firmware refuses any charge voltage above 4.4 V per cell. |
+| **Safe defaults** | Charge current is set to **1.5 A** (total, shared by the parallel cells; the board's PROG resistor alone gives 1 A). Charge voltage and input limits stay at what your **PROG resistor** sets in hardware, unless you override them (see below). The firmware refuses any charge voltage above 4.4 V per cell. |
 | **Self-healing config** | The chip's I2C watchdog is turned off so settings don't revert while the MCU sleeps. If the chip does reset (brown-out, battery swap), the firmware notices and re-applies the settings. |
 | **Low-power measurements** | The ADC runs one conversion per reading (every 5 s) instead of continuously, and polling never blocks. |
 | **Power telemetry** | Solar panel, battery and system voltage/current are sent as Meshtastic **power metrics**, so you can watch them in the app and graph them over time. See [Power telemetry](#power-telemetry) below. |
@@ -183,7 +183,7 @@ All settings are optional build flags. `0` means "keep the hardware default".
 | Flag | Default | Meaning |
 | ---- | ------- | ------- |
 | `BQ25798_CHARGE_VOLTAGE_MV` | 0 (PROG) | Full-charge voltage, e.g. `4200` Li-ion, `4100` for longer cell life, `3600` LiFePO4 |
-| `BQ25798_CHARGE_CURRENT_MA` | 0 (PROG) | Max battery charge current |
+| `BQ25798_CHARGE_CURRENT_MA` | 1500 | Max battery charge current, total for all cells (`0` = keep the PROG default, 1 A on this board) |
 | `BQ25798_INPUT_CURRENT_MA` | 0 | Max current drawn from the panel (the lower of this and the ILIM_HIZ resistor applies) |
 | `BQ25798_MIN_SYS_MV` | 0 | Minimum system (SYS) voltage |
 | `BQ25798_ENABLE_MPPT` | 1 | Solar MPPT on/off |

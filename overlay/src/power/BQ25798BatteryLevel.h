@@ -16,7 +16,8 @@
  *   HAS_BQ25798                       1 = compile the driver in (default on for the XIAO I2C kit)
  *   BQ25798_ADDR                      I2C address (0x6B)
  *   BQ25798_CHARGE_VOLTAGE_MV         battery full voltage, e.g. 4200 (Li-ion) / 3600 (LiFePO4)
- *   BQ25798_CHARGE_CURRENT_MA         max charge current
+ *   BQ25798_CHARGE_CURRENT_MA         max charge current (default 1500 for the solar carrier board,
+ *                                     whose PROG resistor gives 1 A; 0 = keep the PROG default)
  *   BQ25798_INPUT_CURRENT_MA          max current taken from the panel
  *   BQ25798_INPUT_VOLTAGE_MV          fixed input voltage limit (only when MPPT is off)
  *   BQ25798_MIN_SYS_MV                minimum system voltage
@@ -58,7 +59,7 @@
 #define BQ25798_CHARGE_VOLTAGE_MV 0
 #endif
 #ifndef BQ25798_CHARGE_CURRENT_MA
-#define BQ25798_CHARGE_CURRENT_MA 0
+#define BQ25798_CHARGE_CURRENT_MA 1500
 #endif
 #ifndef BQ25798_INPUT_CURRENT_MA
 #define BQ25798_INPUT_CURRENT_MA 0
