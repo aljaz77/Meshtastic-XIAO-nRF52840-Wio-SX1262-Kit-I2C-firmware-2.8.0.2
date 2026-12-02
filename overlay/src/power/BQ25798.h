@@ -238,6 +238,28 @@ class Charger
             updateBits(reg::kChargerCtrl0, 0x20, 0x20);
     }
 
+    /// Read back the settings in force (VREG, ICHG, IINDPM, VSYSMIN, EN_MPPT; the other fields
+    /// are left 0/false). EN_MPPT reads 0 at night: the chip clears it when the panel goes away.
+    bool readConfig(Config &c)
+    {
+        uint8_t b[8]; // VSYSMIN .. IINDPM (0x00 .. 0x07)
+        uint8_t mppt;
+        if (!bus.readRegs(addr, reg::kMinSysVoltage, b, sizeof(b)) || !read8(reg::kMpptCtrl, mppt))
+            return false;
+        c = Config();
+        c.minSystemMv = (uint16_t)(2500 + (b[0] & 0x3F) * 250);
+        c.chargeVoltageMv = (uint16_t)((((b[1] << 8) | b[2]) & 0x07FF) * 10);
+        c.chargeCurrentMa = (uint16_t)((((b[3] << 8) | b[4]) & 0x01FF) * 10);
+        c.inputCurrentMa = (uint16_t)((((b[6] << 8) | b[7]) & 0x01FF) * 10);
+        c.enableMppt = mppt & 0x01;
+        return true;
+    }
+
+    /// REG_RST: every register back to its power-on (PROG pin) default. Used when a setting goes
+    /// back to "hardware default", which configure() can't do because 0 means "leave alone".
+    /// The caller must configure() again afterwards (the I2C watchdog is back on, too).
+    bool resetRegisters() { return updateBits(reg::kTerminationCtrl, 0x40, 0x40); }
+
     /// True if the chip lost our configuration (power-on reset, REG_RST, battery swap...).
     /// configure() sets WATCHDOG=0; any non-zero value means it came back with defaults.
     bool wasReset(bool &reset)

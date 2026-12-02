@@ -32,9 +32,14 @@
  *   BQ25798_SUN_CHECK_INTERVAL_MS     how often to check while waiting (default 600000 = 10 min)
  *   BQ25798_POLL_INTERVAL_MS          how often the chip is read (default 5000)
  *   BQ25798_LOG_INTERVAL_MS           how often a status line is logged (default 60000)
+ *
+ * Charge voltage/current, input current, minimum system voltage and MPPT can also be changed
+ * at runtime by "bq ..." text commands (modules/BQ25798Module.cpp, BQ25798Settings.h). Changed
+ * values are saved to flash and take precedence over the build flags above.
  */
 
 #include "configuration.h"
+#include "power/BQ25798Remote.h"
 #include "power/BQ25798Telemetry.h"
 
 #if !defined(HAS_BQ25798) && defined(SEEED_XIAO_NRF_KIT_I2C)
@@ -45,6 +50,8 @@
 
 #include "Observer.h"
 #include "power/BQ25798.h"
+#include "power/BQ25798Settings.h"
+#include "power/BQ25798Storage.h"
 #include "sleep.h"
 #include <Wire.h>
 #if defined(ARCH_NRF52)
@@ -141,8 +148,11 @@ class BQ25798BatteryLevel : public HasBatteryLevel
             LOG_DEBUG("BQ25798 not found at 0x%02x", BQ25798_ADDR);
             return false;
         }
-        LOG_INFO("BQ25798 solar charger found at 0x%02x (part info 0x%02x, %u-cell)", BQ25798_ADDR, partInfo,
-                 charger.cellCount());
+        cells = charger.cellCount();
+        LOG_INFO("BQ25798 solar charger found at 0x%02x (part info 0x%02x, %u-cell)", BQ25798_ADDR, partInfo, cells);
+        if (cells == 0)
+            return false;
+        loadOverrides();
         if (!applyConfig())
             return false;
 
@@ -198,6 +208,67 @@ class BQ25798BatteryLevel : public HasBatteryLevel
 
     bool isPresent() const { return present; }
 
+    /// Run one "bq ..." text command (see BQ25798Settings.h). False if it isn't one, or there is
+    /// no charger. Changes are applied immediately and saved to flash.
+    bool handleCommand(const char *text, char *reply, size_t len)
+    {
+        if (!present || !reply || len == 0)
+            return false;
+        const bq25798::Command cmd = bq25798::parseCommand(text, overrides, defaults, cells);
+        char cfgLine[120];
+
+        switch (cmd.action) {
+        case bq25798::Action::NotCommand:
+            return false;
+
+        case bq25798::Action::Help:
+            snprintf(reply, len, "%s", bq25798::kHelpText);
+            return true;
+
+        case bq25798::Action::Error:
+            snprintf(reply, len, "error: %s", cmd.message);
+            return true;
+
+        case bq25798::Action::Status: {
+            refresh(true);
+            formatConfigLine(cfgLine, sizeof(cfgLine));
+            char tsNote[24] = "";
+            if (status.tsFlags & 0x08)
+                snprintf(tsNote, sizeof(tsNote), " | too cold");
+            else if (status.tsFlags & 0x01)
+                snprintf(tsNote, sizeof(tsNote), " | too hot");
+            else if (status.tsFlags & 0x04)
+                snprintf(tsNote, sizeof(tsNote), " | cool");
+            else if (status.tsFlags & 0x02)
+                snprintf(tsNote, sizeof(tsNote), " | warm");
+            snprintf(reply, len, "bat %umV %+dmA | in %umV %dmA | %s | die %dC%s%s\n%s", meas.vbatMv, meas.ibatMa,
+                     meas.vbusMv, meas.ibusMa, bq25798::chargeStateName(status.chargeState), (int)meas.dieTempC, tsNote,
+                     (status.fault0 || status.fault1) ? " | FAULT" : "", cfgLine);
+            return true;
+        }
+
+        case bq25798::Action::Set:
+        case bq25798::Action::Reset: {
+            const bq25798::Overrides next = cmd.action == bq25798::Action::Reset ? bq25798::Overrides() : cmd.next;
+            const char *problem = changeSettings(next);
+            if (problem) {
+                snprintf(reply, len, "error: %s", problem);
+                return true;
+            }
+            const bool saved = next.mask ? saveOverrides() : bq25798StorageRemove();
+            formatConfigLine(cfgLine, sizeof(cfgLine));
+            if (cmd.action == bq25798::Action::Reset)
+                snprintf(reply, len, "ok: firmware defaults%s\n%s", saved ? "" : " (flash write FAILED)", cfgLine);
+            else
+                snprintf(reply, len, "ok: %s, %s\n%s", cmd.message, saved ? "saved" : "NOT saved (flash write failed)",
+                         cfgLine);
+            LOG_INFO("BQ25798: settings changed by command: %s", cfgLine);
+            return true;
+        }
+        }
+        return false;
+    }
+
     /// One check while the node is shut down for low battery (see waitForSun()). Returns true
     /// once the battery has read at least BQ25798_RESUME_MV on two checks in a row. Keeps MPPT
     /// on and re-applies the config if the chip reset, so charging stays optimal meanwhile.
@@ -208,10 +279,10 @@ class BQ25798BatteryLevel : public HasBatteryLevel
             return false;
         if (reset)
             applyConfig();
-#if BQ25798_ENABLE_MPPT
-        bool turnedOn = false;
-        charger.keepMpptOn(status, turnedOn);
-#endif
+        if (active.mppt) {
+            bool turnedOn = false;
+            charger.keepMpptOn(status, turnedOn);
+        }
         charger.startAdcConversion();
         delay(150);
         if (!charger.readMeasurements(meas) || meas.vbatMv == 0)
@@ -325,25 +396,111 @@ class BQ25798BatteryLevel : public HasBatteryLevel
     bool loggedChannels = false;
     bool mpptAnnounced = false; // logged "MPPT re-enabled" since the panel came back
     uint8_t recoveredChecks = 0;
+    uint8_t cells = 1;
+
+    /// Build-flag defaults, the values changed by command (saved in flash), and the result
+    static bq25798::Settings buildDefaults()
+    {
+        bq25798::Settings s;
+        s.chargeVoltageMv = BQ25798_CHARGE_VOLTAGE_MV;
+        s.chargeCurrentMa = BQ25798_CHARGE_CURRENT_MA;
+        s.inputCurrentMa = BQ25798_INPUT_CURRENT_MA;
+        s.minSystemMv = BQ25798_MIN_SYS_MV;
+        s.mppt = BQ25798_ENABLE_MPPT;
+        return s;
+    }
+    const bq25798::Settings defaults = buildDefaults();
+    bq25798::Overrides overrides;
+    bq25798::Settings active = defaults;
 
     CallbackObserver<BQ25798BatteryLevel, void *> deepSleepObserver =
         CallbackObserver<BQ25798BatteryLevel, void *>(this, &BQ25798BatteryLevel::onDeepSleep);
 
     bool applyConfig()
     {
+        active = bq25798::effectiveSettings(defaults, overrides);
         bq25798::Config cfg;
-        cfg.chargeVoltageMv = BQ25798_CHARGE_VOLTAGE_MV;
-        cfg.chargeCurrentMa = BQ25798_CHARGE_CURRENT_MA;
-        cfg.inputCurrentMa = BQ25798_INPUT_CURRENT_MA;
+        cfg.chargeVoltageMv = active.chargeVoltageMv;
+        cfg.chargeCurrentMa = active.chargeCurrentMa;
+        cfg.inputCurrentMa = active.inputCurrentMa;
         cfg.inputVoltageMv = BQ25798_INPUT_VOLTAGE_MV;
-        cfg.minSystemMv = BQ25798_MIN_SYS_MV;
-        cfg.enableMppt = BQ25798_ENABLE_MPPT;
+        cfg.minSystemMv = active.minSystemMv;
+        cfg.enableMppt = active.mppt;
         cfg.ignoreTs = BQ25798_IGNORE_TS;
         if (!charger.configure(cfg)) {
             LOG_ERROR("BQ25798 configuration failed (bus error or unsafe charge voltage)");
             return false;
         }
         return true;
+    }
+
+    /// Settings changed by command in an earlier session. A bad or foreign file is ignored and
+    /// removed, so the node always comes up with the firmware defaults rather than garbage.
+    void loadOverrides()
+    {
+        uint8_t rec[bq25798::kSettingsRecordSize + 1];
+        const size_t n = bq25798StorageLoad(rec, sizeof(rec));
+        if (n == 0)
+            return;
+        if (!bq25798::decodeOverrides(rec, n, cells, overrides)) {
+            LOG_WARN("BQ25798: saved settings are invalid, using the firmware defaults");
+            bq25798StorageRemove();
+            return;
+        }
+        LOG_INFO("BQ25798: using settings saved by command (mask 0x%02x)", overrides.mask);
+    }
+
+    bool saveOverrides()
+    {
+        uint8_t rec[bq25798::kSettingsRecordSize];
+        bq25798::encodeOverrides(overrides, rec);
+        return bq25798StorageSave(rec, sizeof(rec));
+    }
+
+    /// Apply new overrides to the chip. Returns nullptr on success, or why it was refused (then
+    /// the previous settings stay in force).
+    const char *changeSettings(const bq25798::Overrides &next)
+    {
+        const bq25798::Settings now = bq25798::effectiveSettings(defaults, overrides);
+        const bq25798::Settings want = bq25798::effectiveSettings(defaults, next);
+
+        // VSYSMIN must stay below VREG (datasheet). 0 = PROG default: 4.2 V / 3.5 V per cell.
+        const uint32_t vreg = want.chargeVoltageMv ? want.chargeVoltageMv : 4200u * cells;
+        const uint32_t vsys = want.minSystemMv ? want.minSystemMv : 3500u * cells;
+        if (vsys >= vreg)
+            return "vsysmin must be below vreg";
+
+        // configure() treats 0 as "leave alone", so going back to a hardware default needs a
+        // register reset first (REG_RST restores the PROG pin values).
+        const bool backToHardware = (now.chargeVoltageMv && !want.chargeVoltageMv) ||
+                                    (now.chargeCurrentMa && !want.chargeCurrentMa) ||
+                                    (now.inputCurrentMa && !want.inputCurrentMa) || (now.minSystemMv && !want.minSystemMv);
+
+        const bq25798::Overrides previous = overrides;
+        overrides = next;
+        if ((backToHardware && !charger.resetRegisters()) || !applyConfig()) {
+            overrides = previous;
+            charger.resetRegisters();
+            applyConfig();
+            return "the charger did not accept it, kept the previous settings";
+        }
+        return nullptr;
+    }
+
+    /// "ichg 1500mA* vreg 4200mV ..." from the chip's registers; * = changed by command
+    void formatConfigLine(char *out, size_t len)
+    {
+        bq25798::Config c;
+        if (!charger.readConfig(c)) {
+            snprintf(out, len, "settings: charger not responding");
+            return;
+        }
+        const uint8_t m = overrides.mask;
+        auto star = [&](uint8_t bit) { return (m & bit) ? "*" : ""; };
+        snprintf(out, len, "ichg %umA%s vreg %umV%s iin %umA%s vsysmin %umV%s mppt %s%s%s", c.chargeCurrentMa,
+                 star(bq25798::field::kChargeCurrent), c.chargeVoltageMv, star(bq25798::field::kChargeVoltage),
+                 c.inputCurrentMa, star(bq25798::field::kInputCurrent), c.minSystemMv, star(bq25798::field::kMinSystem),
+                 active.mppt ? "on" : "off", star(bq25798::field::kMppt), (active.mppt && !c.enableMppt) ? " (idle)" : "");
     }
 
     void refresh(bool force = false)
@@ -371,16 +528,14 @@ class BQ25798BatteryLevel : public HasBatteryLevel
             applyConfig();
         }
 
-#if BQ25798_ENABLE_MPPT
         // EN_MPPT clears every night when the panel voltage drops; turn it back on
         bool mpptTurnedOn = false;
         if (!status.vbusPresent)
             mpptAnnounced = false;
-        else if (charger.keepMpptOn(status, mpptTurnedOn) && mpptTurnedOn && !mpptAnnounced) {
+        else if (active.mppt && charger.keepMpptOn(status, mpptTurnedOn) && mpptTurnedOn && !mpptAnnounced) {
             mpptAnnounced = true;
             LOG_INFO("BQ25798: panel back, MPPT re-enabled");
         }
-#endif
 
         // Read the result of the previous one-shot conversion, then start the next one,
         // so polling never blocks waiting for the ADC.
@@ -451,6 +606,11 @@ bool bq25798GetPowerMetrics(meshtastic_Telemetry *m)
     return m && bq25798Level.getPowerMetrics(m->variant.power_metrics);
 }
 
+bool bq25798HandleCommand(const char *text, char *reply, size_t replyLen)
+{
+    return bq25798Level.handleCommand(text, reply, replyLen);
+}
+
 #else
 static bool bq25798Init()
 {
@@ -461,6 +621,10 @@ bool bq25798HasTelemetry()
     return false;
 }
 bool bq25798GetPowerMetrics(meshtastic_Telemetry *)
+{
+    return false;
+}
+bool bq25798HandleCommand(const char *, char *, size_t)
 {
     return false;
 }

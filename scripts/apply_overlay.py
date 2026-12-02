@@ -4,7 +4,7 @@ meshtastic/firmware checkout.
 
 1. Copies everything under overlay/ into the firmware tree (new files only, so
    upstream code is never overwritten).
-2. Makes small, anchored insertions in two upstream files:
+2. Makes small, anchored insertions in three upstream files:
      src/Power.cpp
      - #include "power/BQ25798BatteryLevel.h" just before Power::setup()
      - `else if (bq25798Init())` in the battery detection chain, just before
@@ -13,6 +13,10 @@ meshtastic/firmware checkout.
      - #include "power/BQ25798Telemetry.h"
      - keep the module enabled when the charger is present (no INA sensor needed)
      - add the charger's readings to every power-metrics packet
+     src/modules/Modules.cpp
+     - #include "modules/BQ25798Module.h"
+     - bq25798SetupModule() in setupModules(), before the text message module, so
+       "bq ..." remote-settings DMs are handled before they reach the chat
    Anchors are matched on text, not line numbers, so unrelated upstream edits
    don't matter. If an anchor disappears the script fails loudly, the
    automatic build stops and an issue is opened, rather than silently
@@ -139,6 +143,49 @@ def patch_power_telemetry_cpp(fw: Path) -> None:
     print("  patched  PowerTelemetry.cpp: include, keep-enabled check, readings in getPowerTelemetry()")
 
 
+MODULES_INCLUDE = '#include "modules/BQ25798Module.h" // added by apply_overlay.py\n'
+MODULES_INCLUDE_ANCHOR = re.compile(r'^#include "configuration\.h"[^\n]*\n', re.M)
+MODULES_SETUP_FUNC = re.compile(r"^void setupModules\(\)\s*\{", re.M)
+MODULES_TEXT_ANCHOR = re.compile(r"^(?P<indent>[ \t]*)textMessageModule = new TextMessageModule\(\);", re.M)
+MODULES_TEXT_GUARD = re.compile(r"^#if !MESHTASTIC_EXCLUDE_TEXTMESSAGE[ \t]*\n\Z")
+
+
+def patch_modules_cpp(fw: Path) -> None:
+    path = fw / "src" / "modules" / "Modules.cpp"
+    if not path.exists():
+        fail("src/modules/Modules.cpp not found (upstream restructured module setup)")
+    text = path.read_text()
+
+    if "modules/BQ25798Module.h" in text:
+        print("  skipped  src/modules/Modules.cpp (already applied)")
+        return
+
+    m = MODULES_INCLUDE_ANCHOR.search(text)
+    if not m:
+        fail("could not find '#include \"configuration.h\"' in src/modules/Modules.cpp")
+    text = text[: m.end()] + MODULES_INCLUDE + text[m.end():]
+
+    f = MODULES_SETUP_FUNC.search(text)
+    if not f:
+        fail("could not find 'void setupModules()' in src/modules/Modules.cpp")
+    matches = [m for m in MODULES_TEXT_ANCHOR.finditer(text) if m.start() > f.end()]
+    if len(matches) != 1:
+        fail(f"expected one 'textMessageModule = new TextMessageModule();' in setupModules(), found {len(matches)}")
+    m = matches[0]
+    ind = m.group("indent")
+    pos = m.start()
+    # Insert above its '#if !MESHTASTIC_EXCLUDE_TEXTMESSAGE' guard, so the remote settings
+    # still work in builds without the text message module
+    line_start = text.rfind("\n", 0, pos - 1) + 1
+    if MODULES_TEXT_GUARD.match(text[line_start:pos]):
+        pos = line_start
+    insert = f"{ind}bq25798SetupModule(); // added by apply_overlay.py (BQ25798 remote settings)\n"
+    text = text[:pos] + insert + text[pos:]
+
+    path.write_text(text)
+    print("  patched  src/modules/Modules.cpp: include, bq25798SetupModule() before the text message module")
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print(__doc__)
@@ -150,6 +197,7 @@ def main() -> int:
     copy_overlay(fw)
     patch_power_cpp(fw)
     patch_power_telemetry_cpp(fw)
+    patch_modules_cpp(fw)
     print("Overlay applied")
     return 0
 

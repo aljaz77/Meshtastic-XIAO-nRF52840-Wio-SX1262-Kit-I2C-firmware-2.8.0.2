@@ -260,7 +260,9 @@ jobs:
           python ../self/scripts/verify_uf2.py "release/firmware-$PIO_ENV-$VERSION.uf2" --version "$VERSION" \
             --require-string "BQ25798 solar charger found" \
             --require-string "MPPT re-enabled" \
-            --require-string "sleeping until the battery reaches" "${ARGS[@]}" | tee uf2-test.txt
+            --require-string "sleeping until the battery reaches" \
+            --require-string "remote settings enabled" \
+            --require-string "BQ25798: remote command from" "${ARGS[@]}" | tee uf2-test.txt
 
       - name: "Self-test 4/4: OTA package integrity"
         working-directory: firmware/release

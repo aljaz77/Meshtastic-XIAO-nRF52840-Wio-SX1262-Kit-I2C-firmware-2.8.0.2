@@ -136,6 +136,7 @@ PCB.
 | **Self-healing config** | The chip's I2C watchdog is turned off so settings don't revert while the MCU sleeps. If the chip does reset (brown-out, battery swap), the firmware notices and re-applies the settings. |
 | **Low-power measurements** | The ADC runs one conversion per reading (every 5 s) instead of continuously, and polling never blocks. |
 | **Power telemetry** | Solar panel, battery and system voltage/current are sent as Meshtastic **power metrics**, so you can watch them in the app and graph them over time. See [Power telemetry](#power-telemetry) below. |
+| **Remote settings** | Charge current/voltage, input current, minimum system voltage and MPPT can be changed from another node with `bq ...` direct messages, saved to flash. See [Remote settings over the mesh](#remote-settings-over-the-mesh). |
 | **Status log** | Once a minute the serial log shows a line such as:<br>`BQ25798: bat 3912mV 250mA \| in 18230mV 90mA \| sys 3922mV \| Fast charge (CC) \| die 31C`<br>plus warnings for battery-temperature limits and faults. |
 | **MPPT every morning** | The BQ25798 clears its MPPT bit every night when the panel voltage drops (datasheet 7.3.6.3) and refuses it while the battery is below VSYSMIN. The firmware turns it back on as soon as the panel is back and the battery is above VSYSMIN, and logs `BQ25798: panel back, MPPT re-enabled` once per morning. |
 | **Restarts with the sun** | On nRF52, Meshtastic's low-battery shutdown is permanent until someone presses reset, so a solar node that drains overnight would stay dead. Instead, on a low-battery shutdown the firmware puts the radio, BLE and peripherals to sleep and **checks the charger every 10 minutes** (`BQ25798: low battery, sleeping until the battery reaches 3600 mV`). Once the battery has read at least 3.6 V twice in a row, the XIAO reboots and runs normally. Turning the node off from the app still powers it off for good. |
@@ -206,6 +207,52 @@ For a local build, export the same string as `PLATFORMIO_BUILD_FLAGS`.
 > LiFePO4 curve) so the battery % and low-battery cutoff are right. And never plug the XIAO's own USB port in while the pack
 > is connected: the XIAO's onboard charger would push the pack towards 4.2 V
 > (see the PCB checklist).
+
+### Remote settings over the mesh
+
+The charger settings can also be changed **while the node is running, from another node**, by
+sending it a direct message. Changes apply at once, are saved to the node's flash, survive
+reboots and firmware updates, and take precedence over the build flags above.
+
+| Message | What it does |
+| ------- | ------------ |
+| `bq status` | Battery, panel, charge state, die temperature, and the settings in force (read back from the chip) |
+| `bq ichg 1200` | Charge current in mA, 100-2000 (also `1.2a`) |
+| `bq vreg 4100` | Charge (full) voltage in mV, 3500-4200 per cell (also `4.1v`; `3600` for LiFePO4) |
+| `bq iin 1000` | Max current drawn from the panel in mA, 100-1500 (the board's ILIM resistors cap it at ~1.45 A anyway) |
+| `bq vsysmin 3300` | Minimum system voltage in mV, 3000-3700 per cell, must stay below vreg |
+| `bq mppt off` / `bq mppt on` | Solar MPPT |
+| `bq ichg default` | One setting back to the firmware default (works for every setting) |
+| `bq reset` | Everything back to the firmware defaults, saved settings deleted |
+| `bq help` | The command list |
+
+The node answers with a direct message, e.g.
+
+```
+ok: ichg 1200mA, saved
+ichg 1200mA* vreg 4200mV iin 1450mA vsysmin 3500mV mppt on
+```
+
+`*` marks a value changed by command; `mppt on (idle)` means MPPT is enabled but the panel is
+dark. Values outside the ranges above are refused with an `error:` reply and change nothing.
+
+**Who can use it.** Only nodes you trust for remote administration: the message must be a
+PKI-encrypted direct message (the lock icon in the app) from a node whose public key is in the
+solar node's **Admin keys**. Messages from anyone else are ignored and just show up as normal
+chat. To set it up:
+
+1. On the node you will manage it **from** (for example your handheld), open the Meshtastic app,
+   **Settings → Security**, and copy its **Public key**.
+2. Connect to the **solar node**, open **Settings → Security → Admin keys**, paste that key into a
+   free slot and save. (This is the same key Meshtastic uses for its own remote administration.)
+3. Make sure both nodes know each other (they show up in each other's node list) so direct
+   messages are PKI-encrypted.
+4. From the managing node, send `bq status` as a direct message to the solar node.
+
+The serial log shows `BQ25798: remote settings enabled (...)` at boot and
+`BQ25798: remote command from 0x...` for every accepted command.
+Build flag `BQ25798_REMOTE_COMMANDS=0` leaves the feature out; `BQ25798_REMOTE_MAX_CHARGE_CURRENT_MA`
+and `BQ25798_REMOTE_MAX_INPUT_CURRENT_MA` change the upper limits (2000 / 1500).
 
 ### PCB design checklist
 
@@ -477,7 +524,11 @@ Output goes to `release/`. Replace the tag with any
 overlay/src/power/BQ25798.h   BQ25798 register driver (no Arduino dependencies, unit-testable)
 overlay/src/power/BQ25798BatteryLevel.h  Meshtastic glue: battery reporting, telemetry, ship mode
 overlay/src/power/BQ25798Telemetry.h     hooks called from the power telemetry module
-scripts/apply_overlay.py      copies overlay/ into upstream and hooks it into Power.cpp
+overlay/src/power/BQ25798Settings.h      remote settings: command parser, limits, flash record
+overlay/src/power/BQ25798Storage.h       remote settings: saving to flash
+overlay/src/power/BQ25798Remote.h        remote settings: hook between the module and the driver
+overlay/src/modules/BQ25798Module.cpp    remote settings: "bq ..." direct messages from admin nodes
+scripts/apply_overlay.py      copies overlay/ into upstream, hooks it into Power.cpp, PowerTelemetry.cpp, Modules.cpp
 scripts/check_pinout.py       self-test: pin assignments vs. upstream variant.h
 scripts/verify_uf2.py         self-test: UF2 image validation
 tests/test_bq25798.cpp        self-test: driver unit tests against a simulated chip

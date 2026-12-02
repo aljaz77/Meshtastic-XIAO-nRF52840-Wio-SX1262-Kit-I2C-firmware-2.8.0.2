@@ -43,6 +43,12 @@ std::vector<std::string> logLines;
 TwoWire Wire;
 #include "sleep.h"
 Observable<void *> notifyDeepSleep;
+#include "FSCommon.h"
+#include "SPILock.h"
+FakeFs fakeFs;
+FakeFsApi fakeFsApi;
+concurrency::Lock fakeSpiLock;
+concurrency::Lock *spiLock = &fakeSpiLock;
 
 #ifndef SEEED_XIAO_NRF_KIT_I2C
 #define SEEED_XIAO_NRF_KIT_I2C // as in the real env: driver enabled by default
@@ -88,6 +94,17 @@ struct FakeBQ25798 : TwoWire::Device {
     {
         writes.push_back({r, v});
         regs[r] = v;
+        if (r == 0x09 && (v & 0x40)) {
+            const bool wasOnline = online;
+            uint8_t adc[0x43 - 0x31];
+            memcpy(adc, regs + 0x31, sizeof(adc));
+            uint8_t st[7];
+            memcpy(st, regs + 0x1B, sizeof(st));
+            powerOnReset(); // REG_RST: registers back to defaults (readings and status stay)
+            memcpy(regs + 0x31, adc, sizeof(adc));
+            memcpy(regs + 0x1B, st, sizeof(st));
+            online = wasOnline;
+        }
     }
 };
 
@@ -610,11 +627,317 @@ static void testMeshtasticAdapter()
 #endif
 }
 
+// ---------------------------------------------------------------------------------------
+// Remote settings: "bq ..." text commands and the flash record
+// ---------------------------------------------------------------------------------------
+static bool has(const char *haystack, const char *needle)
+{
+    return haystack && strstr(haystack, needle) != nullptr;
+}
+
+static void testSettingsParser()
+{
+    using namespace bq25798;
+    Settings defaults;
+    defaults.chargeCurrentMa = 1500;
+    defaults.mppt = true;
+    const Overrides none;
+
+    SECTION("settings: which texts are commands");
+    CHECK(isCommandText("bq"));
+    CHECK(isCommandText("bq status"));
+    CHECK(isCommandText("  /BQ ichg 1200"));
+    CHECK(isCommandText("Bq\n"));
+    CHECK(!isCommandText("bqx"));
+    CHECK(!isCommandText("abq"));
+    CHECK(!isCommandText("b"));
+    CHECK(!isCommandText(""));
+    CHECK(!isCommandText(nullptr));
+    CHECK(!isCommandText("hello bq"));
+
+    SECTION("settings: help, status, reset");
+    CHECK(parseCommand("hello", none, defaults, 1).action == Action::NotCommand);
+    CHECK(parseCommand("bq", none, defaults, 1).action == Action::Help);
+    CHECK(parseCommand("bq help", none, defaults, 1).action == Action::Help);
+    CHECK(parseCommand("bq ?", none, defaults, 1).action == Action::Help);
+    CHECK(parseCommand("bq status", none, defaults, 1).action == Action::Status);
+    CHECK(parseCommand("BQ STATUS", none, defaults, 1).action == Action::Status);
+    CHECK(parseCommand("bq status now", none, defaults, 1).action == Action::Error);
+    CHECK(parseCommand("bq reset", none, defaults, 1).action == Action::Reset);
+    CHECK(strlen(kHelpText) < 200);
+
+    SECTION("settings: numbers and units");
+    {
+        Command c = parseCommand("bq ichg 1200", none, defaults, 1);
+        CHECK(c.action == Action::Set);
+        CHECK_EQ(c.next.mask, field::kChargeCurrent);
+        CHECK_EQ(c.next.values.chargeCurrentMa, 1200);
+        CHECK(has(c.message, "ichg 1200mA"));
+        CHECK_EQ(parseCommand("bq ichg 1.2a", none, defaults, 1).next.values.chargeCurrentMa, 1200);
+        CHECK_EQ(parseCommand("bq ichg 1200mA", none, defaults, 1).next.values.chargeCurrentMa, 1200);
+        CHECK_EQ(parseCommand("bq vreg 4.1v", none, defaults, 1).next.values.chargeVoltageMv, 4100);
+        CHECK_EQ(parseCommand("bq vreg 4.15V", none, defaults, 1).next.values.chargeVoltageMv, 4150);
+        CHECK_EQ(parseCommand("bq vreg 3600mv", none, defaults, 1).next.values.chargeVoltageMv, 3600);
+        CHECK_EQ(parseCommand("bq iin 1000", none, defaults, 1).next.values.inputCurrentMa, 1000);
+        CHECK_EQ(parseCommand("bq vsysmin 3300", none, defaults, 1).next.values.minSystemMv, 3300);
+        CHECK(parseCommand("bq ichg 1.5", none, defaults, 1).action == Action::Error); // amps or mA? refuse
+        CHECK(parseCommand("bq ichg abc", none, defaults, 1).action == Action::Error);
+        CHECK(parseCommand("bq ichg 12x", none, defaults, 1).action == Action::Error);
+        CHECK(parseCommand("bq ichg 1200mv", none, defaults, 1).action == Action::Error); // wrong unit
+        CHECK(parseCommand("bq ichg", none, defaults, 1).action == Action::Error);
+        CHECK(parseCommand("bq ichg 1200 now", none, defaults, 1).action == Action::Error);
+        CHECK(parseCommand("bq ichg 99999999999", none, defaults, 1).action == Action::Error);
+    }
+
+    SECTION("settings: limits");
+    {
+        Command c = parseCommand("bq ichg 50", none, defaults, 1);
+        CHECK(c.action == Action::Error);
+        CHECK(has(c.message, "ichg must be 100-2000 mA"));
+        CHECK(parseCommand("bq ichg 2001", none, defaults, 1).action == Action::Error);
+        CHECK(parseCommand("bq ichg 2000", none, defaults, 1).action == Action::Set);
+        CHECK(parseCommand("bq vreg 4201", none, defaults, 1).action == Action::Error); // never above 4.2 V/cell
+        CHECK(parseCommand("bq vreg 4.4v", none, defaults, 1).action == Action::Error);
+        CHECK(parseCommand("bq vreg 3499", none, defaults, 1).action == Action::Error);
+        CHECK(parseCommand("bq vreg 8400", none, defaults, 2).action == Action::Set); // 2S pack
+        CHECK(parseCommand("bq vreg 8401", none, defaults, 2).action == Action::Error);
+        CHECK(parseCommand("bq iin 1501", none, defaults, 1).action == Action::Error); // above the ILIM resistors
+        CHECK(parseCommand("bq iin 99", none, defaults, 1).action == Action::Error);
+        CHECK(parseCommand("bq vsysmin 2900", none, defaults, 1).action == Action::Error);
+        CHECK(parseCommand("bq vsysmin 3800", none, defaults, 1).action == Action::Error);
+    }
+
+    SECTION("settings: mppt, default, unknown");
+    {
+        Command c = parseCommand("bq mppt off", none, defaults, 1);
+        CHECK(c.action == Action::Set);
+        CHECK_EQ(c.next.mask, field::kMppt);
+        CHECK(!c.next.values.mppt);
+        CHECK(parseCommand("bq mppt ON", none, defaults, 1).next.values.mppt);
+        CHECK(parseCommand("bq mppt maybe", none, defaults, 1).action == Action::Error);
+        CHECK(parseCommand("bq mppt", none, defaults, 1).action == Action::Error);
+
+        Overrides cur;
+        cur.mask = field::kChargeCurrent | field::kMppt;
+        cur.values.chargeCurrentMa = 1200;
+        cur.values.mppt = false;
+        c = parseCommand("bq ichg default", cur, defaults, 1);
+        CHECK(c.action == Action::Set);
+        CHECK_EQ(c.next.mask, field::kMppt); // only ichg went back
+        CHECK(has(c.message, "ichg 1500mA (default)"));
+        CHECK_EQ(parseCommand("bq mppt default", cur, defaults, 1).next.mask, field::kChargeCurrent);
+        CHECK(has(parseCommand("bq vreg default", cur, defaults, 1).message, "hardware default"));
+
+        c = parseCommand("bq foo 12", cur, defaults, 1);
+        CHECK(c.action == Action::Error);
+        CHECK(has(c.message, "unknown 'foo'"));
+
+        Settings eff = effectiveSettings(defaults, cur);
+        CHECK_EQ(eff.chargeCurrentMa, 1200);
+        CHECK(!eff.mppt);
+        CHECK_EQ(eff.chargeVoltageMv, 0);
+    }
+
+    SECTION("settings: flash record");
+    {
+        Overrides o;
+        o.mask = field::kChargeVoltage | field::kChargeCurrent | field::kMppt;
+        o.values.chargeVoltageMv = 4100;
+        o.values.chargeCurrentMa = 1200;
+        o.values.mppt = false;
+        uint8_t rec[kSettingsRecordSize];
+        encodeOverrides(o, rec);
+        Overrides back;
+        CHECK(decodeOverrides(rec, sizeof(rec), 1, back));
+        CHECK_EQ(back.mask, o.mask);
+        CHECK_EQ(back.values.chargeVoltageMv, 4100);
+        CHECK_EQ(back.values.chargeCurrentMa, 1200);
+        CHECK(!back.values.mppt);
+
+        Overrides untouched;
+        CHECK(!decodeOverrides(rec, sizeof(rec) - 1, 1, untouched)); // short
+        uint8_t bad[kSettingsRecordSize];
+        memcpy(bad, rec, sizeof(bad));
+        bad[10] ^= 0x01; // flipped bit: checksum catches it
+        CHECK(!decodeOverrides(bad, sizeof(bad), 1, untouched));
+        memcpy(bad, rec, sizeof(bad));
+        bad[0] = 'X'; // not ours
+        CHECK(!decodeOverrides(bad, sizeof(bad), 1, untouched));
+        CHECK_EQ(untouched.mask, 0);
+
+        Overrides wild = o;
+        wild.values.chargeVoltageMv = 4500; // valid record, unsafe value: refused
+        encodeOverrides(wild, rec);
+        CHECK(!decodeOverrides(rec, sizeof(rec), 1, untouched));
+        wild = o;
+        wild.mask = 0x80; // unknown field
+        encodeOverrides(wild, rec);
+        CHECK(!decodeOverrides(rec, sizeof(rec), 1, untouched));
+    }
+}
+
+static void testRemoteCommands()
+{
+    // Build-flag default for the charge current, and what the chip has without one (PROG: 1 A)
+    const unsigned defIchg = BQ25798_CHARGE_CURRENT_MA ? BQ25798_CHARGE_CURRENT_MA : 1000;
+    char reply[200];
+    char expect[128];
+
+    FakeBQ25798 chip;
+    Wire.dev = &chip;
+    Wire.devAddr = 0x6B;
+    setAdc(chip, 3912, 250, 18230, 90);
+    chip.regs[0x1B] = 0x09;
+    chip.regs[0x1C] = 3 << 5;
+    chip.regs[0x1D] = 0x01;
+    fakeFs.files.clear();
+    fakeMillis += BQ25798_POLL_INTERVAL_MS;
+
+    SECTION("remote: not a command / help");
+    CHECK(!bq25798HandleCommand("hello there", reply, sizeof(reply)));
+    CHECK(bq25798HandleCommand("bq help", reply, sizeof(reply)));
+    CHECK(!strcmp(reply, bq25798::kHelpText));
+
+    SECTION("remote: status shows readings and the settings read back from the chip");
+    CHECK(bq25798HandleCommand("bq status", reply, sizeof(reply)));
+    CHECK(has(reply, "bat 3912mV +250mA | in 18230mV 90mA | Fast charge (CC) | die 31C"));
+    snprintf(expect, sizeof(expect), "ichg %umA vreg 4200mV iin 3000mA vsysmin 3500mV mppt on\n", defIchg);
+    CHECK(has((std::string(reply) + "\n").c_str(), expect));
+    CHECK(strlen(reply) < 200);
+
+    SECTION("remote: change a setting -> applied at once and saved");
+    CHECK(bq25798HandleCommand("bq ichg 1200", reply, sizeof(reply)));
+    CHECK(has(reply, "ok: ichg 1200mA, saved"));
+    CHECK(has(reply, "ichg 1200mA* vreg 4200mV "));
+    CHECK_EQ(chip.get16(0x03), 120);
+    CHECK(fakeFs.files.count("/prefs/bq25798.bin"));
+    CHECK_EQ(fakeFs.files["/prefs/bq25798.bin"].size(), bq25798::kSettingsRecordSize);
+
+    SECTION("remote: a bad value changes nothing");
+    CHECK(bq25798HandleCommand("bq ichg 5000", reply, sizeof(reply)));
+    CHECK(has(reply, "error: ichg must be 100-2000 mA"));
+    CHECK_EQ(chip.get16(0x03), 120);
+    CHECK(bq25798HandleCommand("bq vreg 4.5v", reply, sizeof(reply)));
+    CHECK(has(reply, "error:"));
+    CHECK_EQ(chip.get16(0x01), 420);
+
+    SECTION("remote: mppt off stays off, also when the panel comes back");
+    CHECK(bq25798HandleCommand("bq mppt off", reply, sizeof(reply)));
+    CHECK(has(reply, "mppt off*"));
+    CHECK_EQ(chip.regs[0x15] & 0x01, 0);
+    chip.regs[0x1B] = 0x09;
+    chip.regs[0x1E] = 0x00;
+    fakeMillis += BQ25798_POLL_INTERVAL_MS;
+    bq25798Level.getBattVoltage();
+    CHECK_EQ(chip.regs[0x15] & 0x01, 0);
+    CHECK(bq25798HandleCommand("bq mppt on", reply, sizeof(reply)));
+    CHECK_EQ(chip.regs[0x15] & 0x01, 1);
+    chip.regs[0x15] &= ~0x01; // night clears it...
+    CHECK(bq25798HandleCommand("bq status", reply, sizeof(reply)));
+    CHECK(has(reply, "mppt on* (idle)") || chip.regs[0x15] & 0x01); // ...or the poll already set it again
+
+    SECTION("remote: vreg and vsysmin, and vsysmin must stay below vreg");
+    CHECK(bq25798HandleCommand("bq vreg 3600", reply, sizeof(reply)));
+    CHECK_EQ(chip.get16(0x01), 360);
+    CHECK(bq25798HandleCommand("bq vsysmin 3700", reply, sizeof(reply)));
+    CHECK(has(reply, "error: vsysmin must be below vreg"));
+    CHECK_EQ(chip.regs[0x00] & 0x3F, 4); // still 3.5 V
+    CHECK(bq25798HandleCommand("bq vreg 4100", reply, sizeof(reply)));
+    CHECK(bq25798HandleCommand("bq vsysmin 3250", reply, sizeof(reply)));
+    CHECK_EQ(chip.regs[0x00] & 0x3F, 3); // 3.25 V
+    CHECK(has(reply, "vsysmin 3250mV*"));
+    CHECK(bq25798HandleCommand("bq iin 1000", reply, sizeof(reply)));
+    CHECK_EQ(chip.get16(0x06), 100);
+
+    SECTION("remote: saved settings come back after a reboot");
+    {
+        chip.powerOnReset(); // power cycle: chip back at PROG defaults
+        setAdc(chip, 3900, 100, 18000, 50);
+        chip.regs[0x1D] = 0x01;
+        logLines.clear();
+        auto *rebooted = new BQ25798BatteryLevel(); // leaked on purpose: the test Observable keeps a pointer
+        CHECK(rebooted->init());
+        CHECK_EQ(chip.get16(0x03), 120);
+        CHECK_EQ(chip.get16(0x01), 410);
+        CHECK_EQ(chip.regs[0x00] & 0x3F, 3);
+        CHECK_EQ(chip.get16(0x06), 100);
+        CHECK_EQ(chip.regs[0x15] & 0x01, 1);
+        bool loaded = false;
+        for (auto &l : logLines)
+            loaded |= l.find("using settings saved by command") != std::string::npos;
+        CHECK(loaded);
+        CHECK(rebooted->handleCommand("bq status", reply, sizeof(reply)));
+        CHECK(has(reply, "ichg 1200mA* vreg 4100mV* iin 1000mA* vsysmin 3250mV* mppt on*"));
+    }
+
+    SECTION("remote: one setting back to default");
+    CHECK(bq25798HandleCommand("bq ichg default", reply, sizeof(reply)));
+    CHECK_EQ(chip.get16(0x03), defIchg / 10);
+    CHECK_EQ(chip.get16(0x01), 410); // the others stay
+    CHECK(fakeFs.files.count("/prefs/bq25798.bin"));
+
+    SECTION("remote: reset -> firmware defaults, file removed, hardware values restored");
+    CHECK(bq25798HandleCommand("bq reset", reply, sizeof(reply)));
+    CHECK(has(reply, "ok: firmware defaults"));
+    snprintf(expect, sizeof(expect), "ichg %umA vreg 4200mV iin 3000mA vsysmin 3500mV mppt on", defIchg);
+    CHECK(has(reply, expect));
+    CHECK_EQ(chip.get16(0x01), 420);
+    CHECK_EQ(chip.regs[0x00] & 0x3F, 4);
+    CHECK_EQ(chip.regs[0x10] & 0x07, 0); // configured again after REG_RST (watchdog off)
+    CHECK(!fakeFs.files.count("/prefs/bq25798.bin"));
+
+    SECTION("remote: a failed flash write is reported, the change still applies");
+    fakeFs.failWrites = true;
+    CHECK(bq25798HandleCommand("bq ichg 1000", reply, sizeof(reply)));
+    CHECK(has(reply, "NOT saved"));
+    CHECK_EQ(chip.get16(0x03), 100);
+    fakeFs.failWrites = false;
+    CHECK(bq25798HandleCommand("bq reset", reply, sizeof(reply)));
+
+    SECTION("remote: charger not answering -> error, settings unchanged");
+    chip.online = false;
+    CHECK(bq25798HandleCommand("bq ichg 1300", reply, sizeof(reply)));
+    CHECK(has(reply, "error: the charger did not accept it"));
+    chip.online = true;
+    CHECK(!fakeFs.files.count("/prefs/bq25798.bin"));
+    CHECK(bq25798HandleCommand("bq status", reply, sizeof(reply)));
+    CHECK(!has(reply, "*"));
+
+    SECTION("remote: a corrupt settings file is ignored and removed at boot");
+    {
+        fakeFs.files["/prefs/bq25798.bin"] = std::vector<uint8_t>(bq25798::kSettingsRecordSize, 0x5A);
+        chip.powerOnReset();
+        setAdc(chip, 3900, 100, 18000, 50);
+        logLines.clear();
+        auto *rebooted = new BQ25798BatteryLevel();
+        CHECK(rebooted->init());
+        CHECK_EQ(chip.get16(0x03), defIchg / 10);
+        CHECK(!fakeFs.files.count("/prefs/bq25798.bin"));
+        bool warned = false;
+        for (auto &l : logLines)
+            warned |= l.find("saved settings are invalid") != std::string::npos;
+        CHECK(warned);
+    }
+
+    SECTION("remote: worst-case status reply still fits one message");
+    chip.regs[0x1F] = 0x08;
+    chip.regs[0x20] = 0xFF;
+    setAdc(chip, 4200, -32000, 24000, -32000);
+    CHECK(bq25798HandleCommand("bq status", reply, sizeof(reply)));
+    CHECK(has(reply, "too cold"));
+    CHECK(has(reply, "FAULT"));
+    CHECK(strlen(reply) < 200);
+    chip.regs[0x1F] = 0;
+    chip.regs[0x20] = 0;
+}
+
 int main()
 {
     printf("BQ25798 driver tests\n");
     testDriver();
     testMeshtasticAdapter();
+    testSettingsParser();
+    testRemoteCommands();
     printf("\n%d checks, %d failures\n", checks, failures);
     if (failures)
         printf("BQ25798 tests FAILED\n");

@@ -159,6 +159,9 @@ What the solar firmware does on this board:
   itself once the battery is back above 3.6 V. No reset button needed after a flat night.
 
 See the [firmware README](../README.md) for settings, such as charge current or LiFePO4.
+You can also change the charger settings remotely from another node with direct messages such as
+`bq status` or `bq ichg 1200`: see
+[Remote settings over the mesh](../README.md#remote-settings-over-the-mesh).
 
 ## First power-up
 
