@@ -39,6 +39,12 @@
  */
 
 #include "configuration.h"
+#if __has_include("power/BQ25798BuildId.h")
+#include "power/BQ25798BuildId.h" // written by apply_overlay.py --build-id (CI: short commit id)
+#endif
+#ifndef BQ25798_BUILD_ID
+#define BQ25798_BUILD_ID "local"
+#endif
 #include "power/BQ25798Remote.h"
 #include "power/BQ25798Telemetry.h"
 
@@ -149,7 +155,8 @@ class BQ25798BatteryLevel : public HasBatteryLevel
             return false;
         }
         cells = charger.cellCount();
-        LOG_INFO("BQ25798 solar charger found at 0x%02x (part info 0x%02x, %u-cell)", BQ25798_ADDR, partInfo, cells);
+        LOG_INFO("BQ25798 solar charger found at 0x%02x (part info 0x%02x, %u-cell), solar build %s", BQ25798_ADDR, partInfo,
+                 cells, BQ25798_BUILD_ID);
         if (cells == 0)
             return false;
         loadOverrides();
@@ -227,6 +234,10 @@ class BQ25798BatteryLevel : public HasBatteryLevel
 
         case bq25798::Action::Error:
             snprintf(reply, len, "error: %s", cmd.message);
+            return true;
+
+        case bq25798::Action::Version:
+            snprintf(reply, len, "solar build %s", BQ25798_BUILD_ID);
             return true;
 
         case bq25798::Action::Status: {

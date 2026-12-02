@@ -145,8 +145,10 @@ JST-PH plugs, a solar panel and wire, 4 × M3 screws/standoffs, and some thin wi
 
 ## Firmware
 
-1. Download the newest **`solar-v…`** release from this repository's
-   [Releases page](../../../releases). Use the file `firmware-seeed_xiao_nrf52840_kit_i2c-<version>.uf2`.
+1. Open the [solar builds](https://github.com/aljaz77/Meshtastic-XIAO-nRF52840-Wio-SX1262-Kit-I2C-firmware-2.8.0.2/releases?q=solar-v&expanded=true) on this repository's Releases page and take the
+   release titled **"Solar carrier (newest)"**. Use the file
+   `solar-firmware-seeed_xiao_nrf52840_kit_i2c-<version>-<build>.uf2`. (The plain `v…` releases
+   are for kits without this board; they have no charger driver.)
 2. Plug the XIAO into USB (on or off the board), double-tap its reset button and copy
    the `.uf2` file onto the USB drive that appears.
 3. In the Meshtastic app, turn on **power metrics** in the Telemetry settings to see solar input

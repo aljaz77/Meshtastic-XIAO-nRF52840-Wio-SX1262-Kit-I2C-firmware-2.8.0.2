@@ -198,6 +198,7 @@ enum class Action : uint8_t {
     NotCommand, // not addressed to us, let other modules have it
     Help,
     Status,
+    Version, // which solar build is running
     Set,   // `next` holds the new overrides
     Reset, // `next` is empty: back to the firmware defaults
     Error, // `message` says why
@@ -209,7 +210,7 @@ struct Command {
     char message[72] = {0}; // what changed (Set) or what is wrong (Error)
 };
 
-constexpr const char *kHelpText = "bq status | bq reset | bq ichg <mA> | bq vreg <mV> | bq iin <mA> | bq vsysmin <mV> | "
+constexpr const char *kHelpText = "bq status | bq version | bq reset | bq ichg <mA> | bq vreg <mV> | bq iin <mA> | bq vsysmin <mV> | "
                                   "bq mppt on|off. A value can also be 'default'. * = changed by command";
 
 namespace detail
@@ -309,13 +310,15 @@ inline Command parseCommand(const char *text, const Overrides &current, const Se
     const char *key = w[1];
     const char *val = n > 2 ? w[2] : nullptr;
 
-    if (detail::sameWord(key, "status") || detail::sameWord(key, "reset")) {
+    if (detail::sameWord(key, "status") || detail::sameWord(key, "reset") || detail::sameWord(key, "version")) {
         if (val) {
             cmd.action = Action::Error;
             snprintf(cmd.message, sizeof(cmd.message), "'%s' takes no value", key);
             return cmd;
         }
-        cmd.action = detail::sameWord(key, "status") ? Action::Status : Action::Reset;
+        cmd.action = detail::sameWord(key, "status")    ? Action::Status
+                     : detail::sameWord(key, "version") ? Action::Version
+                                                        : Action::Reset;
         return cmd;
     }
 

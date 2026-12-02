@@ -2,7 +2,8 @@
 
 > [!IMPORTANT]
 > **You are on the `solar-carrier` branch.** It is tuned for the BQ25798 solar carrier PCB
-> and publishes its own releases, tagged `solar-v<upstream version>`. Compared with `main`:
+> and publishes its own releases, tagged `solar-v<Meshtastic version>-<build>`, for example
+> `solar-v2.8.3.65961e2-0dbe813`. Compared with `main`:
 > MPPT is switched back on every morning, a low-battery shutdown sleeps and reboots by itself
 > once the battery recovers ("wait for sun"), and ship mode is off because the carrier has no
 > external ship FET. The 6-hourly check that triggers these builds lives on `main` in
@@ -11,8 +12,16 @@
 > **The PCB itself** (KiCad project, Gerbers/BOM/CPL for JLCPCB, assembly and first power-up
 > guide) is in [`hardware/`](hardware/).
 
+> [!TIP]
+> **Getting the newest solar firmware:** open the [solar builds](https://github.com/aljaz77/Meshtastic-XIAO-nRF52840-Wio-SX1262-Kit-I2C-firmware-2.8.0.2/releases?q=solar-v&expanded=true) and take the
+> release titled **"Solar carrier (newest)"**. Its file is
+> `solar-firmware-seeed_xiao_nrf52840_kit_i2c-<version>-<build>.uf2`. Older solar releases are
+> titled **"Superseded: …"**, and the plain `v…` releases (files without `solar-` in the name) are
+> for boards *without* the solar carrier. To see which build a node runs, send it the direct
+> message `bq version` (see [Which build is on my node?](#which-build-is-on-my-node)).
+
 [![Build & self-test](https://github.com/aljaz77/Meshtastic-XIAO-nRF52840-Wio-SX1262-Kit-I2C-firmware-2.8.0.2/actions/workflows/build.yml/badge.svg)](https://github.com/aljaz77/Meshtastic-XIAO-nRF52840-Wio-SX1262-Kit-I2C-firmware-2.8.0.2/actions/workflows/build.yml)
-[![Latest release](https://img.shields.io/github/v/release/aljaz77/Meshtastic-XIAO-nRF52840-Wio-SX1262-Kit-I2C-firmware-2.8.0.2?include_prereleases&label=firmware)](https://github.com/aljaz77/Meshtastic-XIAO-nRF52840-Wio-SX1262-Kit-I2C-firmware-2.8.0.2/releases)
+[![Newest solar build](https://img.shields.io/github/v/release/aljaz77/Meshtastic-XIAO-nRF52840-Wio-SX1262-Kit-I2C-firmware-2.8.0.2?filter=solar-*&include_prereleases&sort=date&display_name=tag&label=newest%20solar%20build)](https://github.com/aljaz77/Meshtastic-XIAO-nRF52840-Wio-SX1262-Kit-I2C-firmware-2.8.0.2/releases?q=solar-v&expanded=true)
 
 Ready-to-flash [Meshtastic](https://meshtastic.org) firmware for the
 **Seeed Studio XIAO nRF52840 + Wio-SX1262 kit** (SKU 102010710, or the
@@ -22,7 +31,8 @@ port, and includes a driver for a **BQ25798 solar/MPPT charger** add-on board.
 
 A GitHub Action **checks for new Meshtastic releases every 6 hours**. For each
 new release it rebuilds this firmware, self-tests it and publishes it on the
-[Releases page](../../releases).
+Releases page as a [solar build](https://github.com/aljaz77/Meshtastic-XIAO-nRF52840-Wio-SX1262-Kit-I2C-firmware-2.8.0.2/releases?q=solar-v&expanded=true). Every change to this branch is published
+as a new solar build as well.
 
 ---
 
@@ -224,6 +234,7 @@ reboots and firmware updates, and take precedence over the build flags above.
 | `bq mppt off` / `bq mppt on` | Solar MPPT |
 | `bq ichg default` | One setting back to the firmware default (works for every setting) |
 | `bq reset` | Everything back to the firmware defaults, saved settings deleted |
+| `bq version` | Which solar build the node runs, e.g. `solar build 0dbe813` |
 | `bq help` | The command list |
 
 The node answers with a direct message, e.g.
@@ -325,8 +336,9 @@ and `BQ25798_REMOTE_MAX_INPUT_CURRENT_MA` change the upper limits (2000 / 1500).
 
 ### Option A: drag and drop (UF2)
 
-1. Download `firmware-seeed_xiao_nrf52840_kit_i2c-<version>.uf2` from the
-   [latest release](../../releases).
+1. Open the [solar builds](https://github.com/aljaz77/Meshtastic-XIAO-nRF52840-Wio-SX1262-Kit-I2C-firmware-2.8.0.2/releases?q=solar-v&expanded=true), take the release titled
+   **"Solar carrier (newest)"** and download
+   `solar-firmware-seeed_xiao_nrf52840_kit_i2c-<version>-<build>.uf2`.
 2. Plug the XIAO into USB and **double-tap the reset button**. A USB drive
    appears.
 3. Copy the `.uf2` file onto that drive. The board reboots into Meshtastic on
@@ -340,13 +352,21 @@ and `BQ25798_REMOTE_MAX_INPUT_CURRENT_MA` change the upper limits (2000 / 1500).
 
 ### Option B: over Bluetooth (OTA)
 
-Use `firmware-…-ota.zip` with Nordic's **nRF Device Firmware Update** app
+Use `solar-firmware-…-ota.zip` with Nordic's **nRF Device Firmware Update** app
 (Android or iOS). See Meshtastic's
 [nRF52 OTA guide](https://meshtastic.org/docs/getting-started/flashing-firmware/nrf52/ota/).
 
-> The file `firmware-seeed_xiao_nrf52840_kit_i2c-2.8.0.2a20ee5.uf2` in this
-> repository is the original hand-built 2.8.0.2 image. Newer versions are on
-> the [Releases page](../../releases).
+### Which build is on my node?
+
+The Meshtastic app only shows the Meshtastic version (e.g. `2.8.3.65961e2`), which is the same
+for every solar build of that version. The solar build id is the last part of the release tag and
+file name (`…-0dbe813`). To read it from a running node:
+
+- send it the direct message `bq version` (from an admin node, see
+  [Remote settings over the mesh](#remote-settings-over-the-mesh)); it answers `solar build 0dbe813`, or
+- look at the serial log at boot: `BQ25798 solar charger found at 0x6b (...), solar build 0dbe813`.
+
+A build you made yourself without `--build-id` reports `local`.
 
 ---
 
@@ -391,9 +411,12 @@ Key points:
   changes that code so much that the text isn't found, the build stops with a
   clear error and opens an issue, instead of quietly releasing firmware
   without the driver.
-- **Same version names as upstream.** Upstream release `v2.8.1.8e6a88d`
-  becomes release `v2.8.1.8e6a88d` here. Upstream alpha (pre-release) builds
-  are published as pre-releases here too.
+- **Upstream version plus build id.** Upstream release `v2.8.3.65961e2`
+  built from solar commit `0dbe813` becomes release `solar-v2.8.3.65961e2-0dbe813`
+  here, so a newer build never reuses an old name. When a new solar build is
+  published, every older solar release is renamed "Superseded: …" (nothing is
+  deleted). Upstream alpha (pre-release) builds are published as pre-releases
+  here too.
 - **Nothing broken gets published.** Any failing self-test stops the run
   before the release step. If a *scheduled* run fails, the workflow opens a
   GitHub issue ("Automatic build failed for upstream …") so you get notified.
@@ -422,7 +445,7 @@ g++ -std=c++17 -Wall -Wextra -I tests/stubs -I overlay/src tests/test_bq25798.cp
 ```
 
 ```bash
-python3 scripts/verify_uf2.py firmware-seeed_xiao_nrf52840_kit_i2c-2.8.0.2a20ee5.uf2 --version 2.8.0.2a20ee5
+python3 scripts/verify_uf2.py solar-firmware-seeed_xiao_nrf52840_kit_i2c-2.8.3.65961e2-0dbe813.uf2 --version 2.8.3.65961e2
 ```
 
 ```bash
@@ -504,8 +527,10 @@ cd firmware && pip install -r .github/actions/setup-base/requirements.txt
 ```
 
 ```bash
-python3 path/to/this-repo/scripts/apply_overlay.py .
+python3 path/to/this-repo/scripts/apply_overlay.py . --build-id my-build
 ```
+
+`--build-id` is optional: it is what `bq version` and the boot log report (`local` without it).
 
 ```bash
 bash bin/build-nrf52.sh seeed_xiao_nrf52840_kit_i2c
@@ -533,7 +558,6 @@ scripts/check_pinout.py       self-test: pin assignments vs. upstream variant.h
 scripts/verify_uf2.py         self-test: UF2 image validation
 tests/test_bq25798.cpp        self-test: driver unit tests against a simulated chip
 tests/stubs/                  minimal Arduino/Meshtastic stand-ins for the unit tests
-firmware-…-2.8.0.2a20ee5.uf2  original hand-built 2.8.0.2 image
 ```
 
 ---

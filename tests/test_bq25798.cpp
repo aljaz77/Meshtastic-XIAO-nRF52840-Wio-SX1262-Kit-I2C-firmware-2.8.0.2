@@ -664,6 +664,8 @@ static void testSettingsParser()
     CHECK(parseCommand("BQ STATUS", none, defaults, 1).action == Action::Status);
     CHECK(parseCommand("bq status now", none, defaults, 1).action == Action::Error);
     CHECK(parseCommand("bq reset", none, defaults, 1).action == Action::Reset);
+    CHECK(parseCommand("bq version", none, defaults, 1).action == Action::Version);
+    CHECK(parseCommand("bq version 2", none, defaults, 1).action == Action::Error);
     CHECK(strlen(kHelpText) < 200);
 
     SECTION("settings: numbers and units");
@@ -797,6 +799,8 @@ static void testRemoteCommands()
     CHECK(!bq25798HandleCommand("hello there", reply, sizeof(reply)));
     CHECK(bq25798HandleCommand("bq help", reply, sizeof(reply)));
     CHECK(!strcmp(reply, bq25798::kHelpText));
+    CHECK(bq25798HandleCommand("bq version", reply, sizeof(reply)));
+    CHECK(!strcmp(reply, "solar build " BQ25798_BUILD_ID));
 
     SECTION("remote: status shows readings and the settings read back from the chip");
     CHECK(bq25798HandleCommand("bq status", reply, sizeof(reply)));

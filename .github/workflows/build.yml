@@ -70,6 +70,7 @@ jobs:
     outputs:
       ref: ${{ steps.pick.outputs.ref }}
       tag: ${{ steps.decide.outputs.tag }}
+      build_id: ${{ steps.decide.outputs.build_id }}
       is_release: ${{ steps.pick.outputs.is_release }}
       prerelease: ${{ steps.pick.outputs.prerelease }}
       upstream_url: ${{ steps.pick.outputs.upstream_url }}
@@ -123,8 +124,12 @@ jobs:
           ON_SOLAR_BRANCH: ${{ github.ref_name == 'solar-carrier' }}
         run: |
           set -euo pipefail
-          TAG="$TAG_PREFIX$REF"
+          # One release per (upstream version, solar commit), e.g. solar-v2.8.3.65961e2-0dbe813,
+          # so every build has its own tag and file names and older ones are easy to tell apart.
+          BUILD_ID="${GITHUB_SHA::7}"
+          TAG="$TAG_PREFIX$REF-$BUILD_ID"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "build_id=$BUILD_ID" >> "$GITHUB_OUTPUT"
           # A push changes the solar code: re-publish the current upstream version with it
           if [ "$EVENT" = "push" ]; then FORCE=true; fi
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
@@ -216,7 +221,7 @@ jobs:
           "$RUNNER_TEMP/test_bq25798_ship" | tail -1
 
       - name: Apply overlay (BQ25798 driver) to upstream source
-        run: python self/scripts/apply_overlay.py firmware
+        run: python self/scripts/apply_overlay.py firmware --build-id "${{ needs.check.outputs.build_id }}"
 
       - name: "Self-test 2/4: pinout still matches the documented wiring"
         working-directory: firmware
@@ -262,7 +267,8 @@ jobs:
             --require-string "MPPT re-enabled" \
             --require-string "sleeping until the battery reaches" \
             --require-string "remote settings enabled" \
-            --require-string "BQ25798: remote command from" "${ARGS[@]}" | tee uf2-test.txt
+            --require-string "BQ25798: remote command from" \
+            --require-string "${{ needs.check.outputs.build_id }}" "${ARGS[@]}" | tee uf2-test.txt
 
       - name: "Self-test 4/4: OTA package integrity"
         working-directory: firmware/release
@@ -369,6 +375,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ needs.check.outputs.tag }}
+      BUILD_ID: ${{ needs.check.outputs.build_id }}
       UPSTREAM_REF: ${{ needs.check.outputs.ref }}
       VERSION: ${{ needs.build.outputs.version }}
       PRERELEASE: ${{ needs.check.outputs.prerelease }}
@@ -380,10 +387,27 @@ jobs:
           name: ${{ needs.build.outputs.artifact }}
           path: out
 
+      - name: Put the build id in the file names
+        run: |
+          cd out
+          for f in firmware-"$PIO_ENV-$VERSION"*; do
+            mv -- "$f" "${f/firmware-$PIO_ENV-$VERSION/solar-firmware-$PIO_ENV-$VERSION-$BUILD_ID}"
+          done
+          rm -f SHA256SUMS.txt
+          sha256sum -- * > SHA256SUMS.txt
+          ls -l
+
       - name: Write release notes
         run: |
           if [ "$HIL" = "success" ]; then HIL_LINE="✅ Flashed to a real XIAO nRF52840 kit and verified over USB"; else HIL_LINE="➖ Hardware-in-the-loop test not configured"; fi
           cat > notes.md <<EOF
+          > **Solar build \`$BUILD_ID\`** (commit [$BUILD_ID](https://github.com/$GITHUB_REPOSITORY/commit/$GITHUB_SHA) on \`$SOLAR_BRANCH\`).
+          > The newest solar build is always the one titled **"Solar carrier (newest)"**, see
+          > [all solar builds](https://github.com/$GITHUB_REPOSITORY/releases?q=solar-v&expanded=true).
+          > To check what a node runs: its boot log says \`BQ25798 solar charger found ... solar build $BUILD_ID\`,
+          > or send it the DM \`bq version\`. The Meshtastic app only shows the Meshtastic version ($VERSION),
+          > which is the same for every solar build of that version.
+
           **Solar carrier build** (branch \`$SOLAR_BRANCH\`): Meshtastic **$VERSION** for the
           **Seeed XIAO nRF52840 + Wio-SX1262 kit** on the BQ25798 solar carrier PCB. I2C variant
           (PlatformIO env \`$PIO_ENV\`), built from upstream [$UPSTREAM_REF]($UPSTREAM_URL) plus this
@@ -409,15 +433,15 @@ jobs:
           | User button | D0 | P0.02 |
 
           ### Which file do I need?
-          - \`firmware-$PIO_ENV-$VERSION.uf2\`: drag-and-drop install (double-tap reset → copy to the USB drive that appears)
-          - \`firmware-$PIO_ENV-$VERSION-ota.zip\`: Bluetooth OTA with the Nordic "nRF Device Firmware Update" app
+          - \`solar-firmware-$PIO_ENV-$VERSION-$BUILD_ID.uf2\`: drag-and-drop install (double-tap reset → copy to the USB drive that appears)
+          - \`solar-firmware-$PIO_ENV-$VERSION-$BUILD_ID-ota.zip\`: Bluetooth OTA with the Nordic "nRF Device Firmware Update" app
           - \`Meshtastic_nRF52_factory_erase_v3_S140_7.3.0.uf2\`: wipes all settings (flash this first, then the firmware)
           - \`.elf\`: debug symbols, only needed to decode crash logs
 
           ### Self-tests
           - ✅ BQ25798 driver unit tests against a simulated charger
           - ✅ Pinout matches the documented wiring
-          - ✅ UF2 format, nRF52840 family ID, flash layout, version string, radio, I2C & BQ25798 drivers
+          - ✅ UF2 format, nRF52840 family ID, flash layout, version string, build id, radio, I2C, BQ25798 driver & remote settings
           - ✅ OTA package integrity
           - $HIL_LINE
 
@@ -434,7 +458,7 @@ jobs:
 
       - name: Create or update release
         run: |
-          TITLE="Solar carrier: Meshtastic $VERSION, XIAO nRF52840 + Wio-SX1262 + BQ25798"
+          TITLE="Solar carrier (newest): build $BUILD_ID, Meshtastic $VERSION, XIAO nRF52840 + Wio-SX1262 + BQ25798"
           FLAGS=(--latest=false) # main's plain I2C releases stay "Latest"
           [ "$PRERELEASE" = "true" ] && FLAGS+=(--prerelease)
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
@@ -444,6 +468,27 @@ jobs:
             gh release create "$TAG" out/* --repo "$GITHUB_REPOSITORY" \
               --target "$GITHUB_SHA" --title "$TITLE" --notes-file notes.md "${FLAGS[@]}"
           fi
+
+      - name: Mark older solar releases as superseded
+        run: |
+          # Nothing is deleted: older solar releases stay downloadable, but their title and
+          # first line say which build replaced them, so nobody flashes one by mistake.
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 200 --json tagName,name \
+            --jq '.[] | select(.tagName | startswith("solar-")) | [.tagName, .name] | @tsv' |
+          while IFS=$'\t' read -r OLD_TAG OLD_NAME; do
+            [ "$OLD_TAG" = "$TAG" ] && continue
+            case "$OLD_NAME" in "Superseded"*) continue ;; esac
+            NAME="${OLD_NAME/Solar carrier (newest): /Solar carrier: }"
+            gh release view "$OLD_TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body > old-body.md
+            {
+              echo "> [!WARNING]"
+              echo "> **Superseded.** Use the newest solar build instead: [$TAG](https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG)."
+              echo
+              cat old-body.md
+            } > old-notes.md
+            gh release edit "$OLD_TAG" --repo "$GITHUB_REPOSITORY" --title "Superseded: $NAME" --notes-file old-notes.md
+            echo "marked $OLD_TAG as superseded"
+          done
 
   # ---------------------------------------------------------------------------
   # 5. If a scheduled build breaks, open (or update) an issue so it's noticed
