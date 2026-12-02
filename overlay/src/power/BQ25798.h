@@ -41,6 +41,7 @@ constexpr uint8_t kNtcCtrl1 = 0x18;       // TS_IGNORE = bit 0
 constexpr uint8_t kStatus0 = 0x1B;         // PG_STAT = bit 3, VBUS_PRESENT_STAT = bit 0
 constexpr uint8_t kStatus1 = 0x1C;         // CHG_STAT[7:5], VBUS_STAT[4:1]
 constexpr uint8_t kStatus2 = 0x1D;         // VBAT_PRESENT_STAT = bit 0
+constexpr uint8_t kStatus3 = 0x1E;         // VSYS_STAT = bit 4 (VBAT < VSYSMIN)
 constexpr uint8_t kStatus4 = 0x1F;         // TS_COLD/COOL/WARM/HOT = bits 3..0
 constexpr uint8_t kFault0 = 0x20;
 constexpr uint8_t kFault1 = 0x21;
@@ -115,6 +116,7 @@ struct Status {
     bool vbusPresent = false;    // input (solar/USB) voltage present
     bool powerGood = false;      // input is good enough to be used
     bool batteryPresent = false; // VBAT above VBAT_UVLOZ
+    bool vsysMin = false;        // VSYS_STAT: VBAT < VSYSMIN, SYS held at the minimum (MPPT can't run)
     ChargeState chargeState = ChargeState::NotCharging;
     uint8_t vbusType = 0;    // VBUS_STAT[3:0]
     uint8_t tsFlags = 0;     // STATUS_4[3:0]: bit3 cold, bit2 cool, bit1 warm, bit0 hot
@@ -263,6 +265,7 @@ class Charger
         s.chargeState = (ChargeState)((st[1] >> 5) & 0x07);
         s.vbusType = (st[1] >> 1) & 0x0F;
         s.batteryPresent = st[2] & 0x01;
+        s.vsysMin = st[3] & 0x10;
         s.tsFlags = st[4] & 0x0F;
         s.fault0 = f[0];
         s.fault1 = f[1];
@@ -287,6 +290,29 @@ class Charger
         return true;
     }
 
+    /// The chip clears EN_MPPT whenever VBUS drops below VBUS_PRESENT (every night on a solar
+    /// node) and refuses to set it while VBAT < VSYSMIN (datasheet SLUSDV2C 7.3.6.3). Call this
+    /// while polling: once the panel is back and the battery is above VSYSMIN it sets EN_MPPT
+    /// again. `turnedOn` reports whether this call wrote the bit.
+    bool keepMpptOn(const Status &s, bool &turnedOn)
+    {
+        turnedOn = false;
+        if (!s.vbusPresent || s.vsysMin)
+            return true; // the chip would ignore (and clear) the bit now
+        uint8_t v;
+        if (!read8(reg::kMpptCtrl, v))
+            return false;
+        if (v & 0x01)
+            return true;
+        if (!write8(reg::kMpptCtrl, (uint8_t)(v | 0x01)))
+            return false;
+        turnedOn = true;
+        return true;
+    }
+
+    /// Only works on boards with an external N-channel ship FET on SDRV (datasheet 7.3.12):
+    /// ship mode switches that FET, not the charger's internal BATFET. Without one (SDRV only
+    /// has the 1 nF cap to GND) the battery stays connected to SYS.
     /// Cut power to the whole system (BATFET off) after a 10 s delay. The chip leaves ship
     /// mode by itself when an input (solar panel) is connected or QON is pressed, so a node
     /// that ran flat overnight cold-boots again when the sun comes up.

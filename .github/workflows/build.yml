@@ -1,15 +1,21 @@
 name: Build & self-test firmware
+run-name: "Solar carrier build (${{ github.event_name }}${{ github.event.inputs.scheduled == 'true' && ', scheduled' || '' }})"
 
-# Watches meshtastic/firmware for new releases. When one appears, this builds
-# the Seeed XIAO nRF52840 + Wio-SX1262 "I2C" variant with this repo's overlay
-# (BQ25798 solar charger driver), runs the self-tests and publishes the result
-# as a GitHub Release in this repository.
+# SOLAR CARRIER BRANCH (solar-carrier). Builds the Seeed XIAO nRF52840 + Wio-SX1262 "I2C"
+# variant with this branch's overlay (BQ25798 solar charger driver, tuned for the solar
+# carrier PCB), runs the self-tests and publishes "solar-v<upstream version>" releases.
+#
+# GitHub only runs `schedule:` triggers from the default branch, so the 6-hourly check lives
+# on main in .github/workflows/solar-carrier-schedule.yml, which dispatches this workflow
+# on this branch with scheduled=true. main's own I2C releases are untouched.
 
 on:
-  schedule:
-    - cron: "23 */6 * * *" # every 6 hours; does nothing if there is no new upstream release
   workflow_dispatch:
     inputs:
+      scheduled:
+        description: "Set by the scheduler on main: only build when there is a new upstream release"
+        type: boolean
+        default: false
       upstream_ref:
         description: "Upstream tag/branch/commit to build (empty = newest release)"
         required: false
@@ -22,8 +28,9 @@ on:
         description: "Rebuild and replace assets even if this release already exists here"
         type: boolean
         default: false
-  # Any branch: build + test changes before they are merged. Only the default branch publishes.
+  # Pushes to this branch build, test and re-publish the current version with the new code.
   push:
+    branches: [solar-carrier]
     paths:
       - ".github/workflows/build.yml"
       - "scripts/**"
@@ -39,6 +46,8 @@ on:
 env:
   UPSTREAM_REPO: meshtastic/firmware
   PIO_ENV: seeed_xiao_nrf52840_kit_i2c
+  SOLAR_BRANCH: solar-carrier
+  TAG_PREFIX: solar-
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -60,6 +69,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       ref: ${{ steps.pick.outputs.ref }}
+      tag: ${{ steps.decide.outputs.tag }}
       is_release: ${{ steps.pick.outputs.is_release }}
       prerelease: ${{ steps.pick.outputs.prerelease }}
       upstream_url: ${{ steps.pick.outputs.upstream_url }}
@@ -108,31 +118,36 @@ jobs:
           REF: ${{ steps.pick.outputs.ref }}
           IS_RELEASE: ${{ steps.pick.outputs.is_release }}
           FORCE: ${{ github.event.inputs.force || 'false' }}
+          SCHEDULED: ${{ github.event.inputs.scheduled || 'false' }}
           EVENT: ${{ github.event_name }}
-          ON_DEFAULT_BRANCH: ${{ github.ref_name == github.event.repository.default_branch }}
+          ON_SOLAR_BRANCH: ${{ github.ref_name == 'solar-carrier' }}
         run: |
           set -euo pipefail
-          if gh release view "$REF" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          TAG="$TAG_PREFIX$REF"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          # A push changes the solar code: re-publish the current upstream version with it
+          if [ "$EVENT" = "push" ]; then FORCE=true; fi
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             EXISTS=true
           else
             EXISTS=false
           fi
 
           PUBLISH=false
-          if [ "$IS_RELEASE" = "true" ] && [ "$EVENT" != "pull_request" ] && [ "$ON_DEFAULT_BRANCH" = "true" ]; then
+          if [ "$IS_RELEASE" = "true" ] && [ "$EVENT" != "pull_request" ] && [ "$ON_SOLAR_BRANCH" = "true" ]; then
             if [ "$EXISTS" = "false" ] || [ "$FORCE" = "true" ]; then PUBLISH=true; fi
           fi
 
           # Scheduled runs only build when there is something new to publish.
           # Manual runs, pushes and PRs always build so the pipeline itself is tested.
           BUILD=$PUBLISH
-          if [ "$EVENT" != "schedule" ]; then BUILD=true; fi
+          if [ "$SCHEDULED" != "true" ]; then BUILD=true; fi
 
-          echo "Already published here: $EXISTS -> build=$BUILD publish=$PUBLISH"
+          echo "Release $TAG already published here: $EXISTS -> build=$BUILD publish=$PUBLISH"
           echo "build=$BUILD" >> "$GITHUB_OUTPUT"
           echo "publish=$PUBLISH" >> "$GITHUB_OUTPUT"
           {
-            echo "### Upstream: \`$REF\`"
+            echo "### Upstream: \`$REF\` -> release \`$TAG\`"
             echo "- already released here: **$EXISTS**"
             echo "- build: **$BUILD**, publish: **$PUBLISH**"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -195,6 +210,10 @@ jobs:
             -DSEEED_XIAO_NRF52840_KIT -DSEEED_XIAO_NRF_KIT_I2C -DCONFIG_NFCT_PINS_AS_GPIOS=1 -include variant.h \
             tests/test_bq25798.cpp -o "$RUNNER_TEMP/test_bq25798_variant"
           "$RUNNER_TEMP/test_bq25798_variant" | tail -1
+          # And once with ship mode enabled, so that code path stays tested too
+          g++ -std=c++17 -Wall -Wextra -Werror -DBQ25798_SHIP_MODE_ON_LOW_BATTERY=1 -I tests/stubs -I overlay/src \
+            tests/test_bq25798.cpp -o "$RUNNER_TEMP/test_bq25798_ship"
+          "$RUNNER_TEMP/test_bq25798_ship" | tail -1
 
       - name: Apply overlay (BQ25798 driver) to upstream source
         run: python self/scripts/apply_overlay.py firmware
@@ -239,7 +258,9 @@ jobs:
           ARGS=()
           if [ -n "$LD" ] && [ -f "$LD" ]; then ARGS=(--ld "$LD"); fi
           python ../self/scripts/verify_uf2.py "release/firmware-$PIO_ENV-$VERSION.uf2" --version "$VERSION" \
-            --require-string "BQ25798 solar charger found" "${ARGS[@]}" | tee uf2-test.txt
+            --require-string "BQ25798 solar charger found" \
+            --require-string "MPPT re-enabled" \
+            --require-string "sleeping until the battery reaches" "${ARGS[@]}" | tee uf2-test.txt
 
       - name: "Self-test 4/4: OTA package integrity"
         working-directory: firmware/release
@@ -345,7 +366,8 @@ jobs:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
-      TAG: ${{ needs.check.outputs.ref }}
+      TAG: ${{ needs.check.outputs.tag }}
+      UPSTREAM_REF: ${{ needs.check.outputs.ref }}
       VERSION: ${{ needs.build.outputs.version }}
       PRERELEASE: ${{ needs.check.outputs.prerelease }}
       UPSTREAM_URL: ${{ needs.check.outputs.upstream_url }}
@@ -360,11 +382,20 @@ jobs:
         run: |
           if [ "$HIL" = "success" ]; then HIL_LINE="✅ Flashed to a real XIAO nRF52840 kit and verified over USB"; else HIL_LINE="➖ Hardware-in-the-loop test not configured"; fi
           cat > notes.md <<EOF
-          Meshtastic **$VERSION** built for the **Seeed XIAO nRF52840 + Wio-SX1262 kit**, I2C variant
-          (PlatformIO env \`$PIO_ENV\`), built from upstream [$TAG]($UPSTREAM_URL) plus this repo's
-          small overlay: a driver for a **BQ25798 solar/MPPT charger** on the I2C bus (detected
+          **Solar carrier build** (branch \`$SOLAR_BRANCH\`): Meshtastic **$VERSION** for the
+          **Seeed XIAO nRF52840 + Wio-SX1262 kit** on the BQ25798 solar carrier PCB. I2C variant
+          (PlatformIO env \`$PIO_ENV\`), built from upstream [$UPSTREAM_REF]($UPSTREAM_URL) plus this
+          branch's overlay: a driver for the **BQ25798 solar/MPPT charger** on the I2C bus (detected
           automatically; without it the node behaves like stock firmware). Solar panel, battery and
           system voltage/current are sent as power telemetry (ch1/ch2/ch3) when power metrics are enabled.
+
+          Solar carrier behaviour:
+          - MPPT is switched back on every morning (the charger clears it each night).
+          - On a low-battery shutdown the node sleeps, checks the charger every 10 minutes and
+            reboots by itself once the battery reaches 3.6 V. No reset button needed after a flat night.
+          - Ship mode is off (the carrier has no external ship FET, so it couldn't cut power).
+
+          The plain I2C builds without these changes are the releases without the \`solar-\` prefix.
 
           ### Wiring in this variant
           | Function | XIAO pin | nRF52840 |
@@ -395,14 +426,14 @@ jobs:
           \`\`\`
           </details>
 
-          Firmware source: https://github.com/$UPSTREAM_REPO/tree/$TAG + [overlay](https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_SHA/overlay) (GPL-3.0)
+          Firmware source: https://github.com/$UPSTREAM_REPO/tree/$UPSTREAM_REF + [overlay](https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_SHA/overlay) (GPL-3.0)
           EOF
           cat notes.md
 
       - name: Create or update release
         run: |
-          TITLE="Meshtastic $VERSION: XIAO nRF52840 + Wio-SX1262 (I2C + BQ25798 solar)"
-          FLAGS=()
+          TITLE="Solar carrier: Meshtastic $VERSION, XIAO nRF52840 + Wio-SX1262 + BQ25798"
+          FLAGS=(--latest=false) # main's plain I2C releases stay "Latest"
           [ "$PRERELEASE" = "true" ] && FLAGS+=(--prerelease)
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" out/* --clobber --repo "$GITHUB_REPOSITORY"
@@ -418,7 +449,7 @@ jobs:
   report-failure:
     name: Report failure
     needs: [check, build, hardware-test, release]
-    if: failure() && github.event_name == 'schedule'
+    if: failure() && github.event.inputs.scheduled == 'true'
     runs-on: ubuntu-latest
     permissions:
       issues: write
@@ -428,7 +459,7 @@ jobs:
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
       - run: |
-          TITLE="Automatic build failed for upstream $REF"
+          TITLE="Solar carrier: automatic build failed for upstream $REF"
           BODY="The scheduled build/self-test for upstream \`$REF\` failed: $RUN_URL"
           NUM=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$TITLE\" in:title" --json number --jq '.[0].number')
           if [ -n "$NUM" ]; then

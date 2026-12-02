@@ -1,5 +1,13 @@
 # Meshtastic for XIAO nRF52840 + Wio-SX1262: I2C edition
 
+> [!IMPORTANT]
+> **You are on the `solar-carrier` branch.** It is tuned for the BQ25798 solar carrier PCB
+> and publishes its own releases, tagged `solar-v<upstream version>`. Compared with `main`:
+> MPPT is switched back on every morning, a low-battery shutdown sleeps and reboots by itself
+> once the battery recovers ("wait for sun"), and ship mode is off because the carrier has no
+> external ship FET. The 6-hourly check that triggers these builds lives on `main` in
+> `.github/workflows/solar-carrier-schedule.yml`; `main`'s own I2C releases are unchanged.
+
 [![Build & self-test](https://github.com/aljaz77/Meshtastic-XIAO-nRF52840-Wio-SX1262-Kit-I2C-firmware-2.8.0.2/actions/workflows/build.yml/badge.svg)](https://github.com/aljaz77/Meshtastic-XIAO-nRF52840-Wio-SX1262-Kit-I2C-firmware-2.8.0.2/actions/workflows/build.yml)
 [![Latest release](https://img.shields.io/github/v/release/aljaz77/Meshtastic-XIAO-nRF52840-Wio-SX1262-Kit-I2C-firmware-2.8.0.2?include_prereleases&label=firmware)](https://github.com/aljaz77/Meshtastic-XIAO-nRF52840-Wio-SX1262-Kit-I2C-firmware-2.8.0.2/releases)
 
@@ -126,7 +134,9 @@ PCB.
 | **Low-power measurements** | The ADC runs one conversion per reading (every 5 s) instead of continuously, and polling never blocks. |
 | **Power telemetry** | Solar panel, battery and system voltage/current are sent as Meshtastic **power metrics**, so you can watch them in the app and graph them over time. See [Power telemetry](#power-telemetry) below. |
 | **Status log** | Once a minute the serial log shows a line such as:<br>`BQ25798: bat 3912mV 250mA \| in 18230mV 90mA \| sys 3922mV \| Fast charge (CC) \| die 31C`<br>plus warnings for battery-temperature limits and faults. |
-| **Restarts with the sun** | On nRF52, Meshtastic's low-battery shutdown is permanent until someone presses reset, so a solar node that drains overnight would stay dead. Instead, on a low-battery shutdown the firmware puts the BQ25798 into **ship mode**, which cuts power to the whole board after 10 s. The chip leaves ship mode when the panel delivers power again (or QON is pressed), and the XIAO boots normally. Turning the node off from the app does *not* do this. |
+| **MPPT every morning** | The BQ25798 clears its MPPT bit every night when the panel voltage drops (datasheet 7.3.6.3) and refuses it while the battery is below VSYSMIN. The firmware turns it back on as soon as the panel is back and the battery is above VSYSMIN, and logs `BQ25798: panel back, MPPT re-enabled` once per morning. |
+| **Restarts with the sun** | On nRF52, Meshtastic's low-battery shutdown is permanent until someone presses reset, so a solar node that drains overnight would stay dead. Instead, on a low-battery shutdown the firmware puts the radio, BLE and peripherals to sleep and **checks the charger every 10 minutes** (`BQ25798: low battery, sleeping until the battery reaches 3600 mV`). Once the battery has read at least 3.6 V twice in a row, the XIAO reboots and runs normally. Turning the node off from the app still powers it off for good. |
+| **Ship mode (off)** | Ship mode only switches an *external* ship FET on the charger's SDRV pin (datasheet 7.3.12). The solar carrier has none, so it is off by default. Boards with a ship FET can turn it on with `BQ25798_SHIP_MODE_ON_LOW_BATTERY=1`. |
 
 > [!NOTE]
 > During boot, the I2C scanner prints `BQ25896` for address `0x6B`. That's
@@ -176,7 +186,10 @@ All settings are optional build flags. `0` means "keep the hardware default".
 | `BQ25798_ENABLE_MPPT` | 1 | Solar MPPT on/off |
 | `BQ25798_INPUT_VOLTAGE_MV` | 0 | Fixed input voltage limit, only when MPPT is off |
 | `BQ25798_IGNORE_TS` | 0 | Set to 1 only if there is **no** thermistor (see the PCB checklist) |
-| `BQ25798_SHIP_MODE_ON_LOW_BATTERY` | 1 | The "restart with the sun" behaviour above |
+| `BQ25798_WAIT_FOR_SUN_ON_LOW_BATTERY` | 1 | The "restart with the sun" behaviour above (nRF52) |
+| `BQ25798_RESUME_MV` | 3600 | Battery voltage that counts as recovered |
+| `BQ25798_SUN_CHECK_INTERVAL_MS` | 600000 | How often to check while waiting (10 min) |
+| `BQ25798_SHIP_MODE_ON_LOW_BATTERY` | 0 | Ship mode on low battery; only for boards with an external ship FET |
 | `BQ25798_POLL_INTERVAL_MS` / `BQ25798_LOG_INTERVAL_MS` | 5000 / 60000 | Read and log intervals |
 | `HAS_BQ25798` | 1 | Set to 0 to leave the driver out |
 
@@ -241,10 +254,15 @@ For a local build, export the same string as `PLATFORMIO_BUILD_FLAGS`.
 4. Enable power telemetry (see above) and check the app: Ch1 should match the
    panel, and Ch2 should match the battery, with a positive current while
    charging.
-5. **Ship mode:** run the node from a bench supply instead of the cell, with
-   the panel disconnected. Lower the voltage below about 3.1 V. After about
-   10 low readings, the log shows `entering ship mode`, and about 10 s later
-   SYS turns off. Connect the panel and the node should boot again.
+5. **Wait for sun:** run the node from a bench supply on the battery
+   connector instead of a cell, with the panel disconnected. Lower the voltage
+   below about 3.1 V. After about 10 low readings, the log shows
+   `sleeping until the battery reaches 3600 mV` and the node goes quiet.
+   Raise the supply to 3.7 V (or connect the panel and let it charge): within
+   two checks (about 20 minutes; build with
+   `-DBQ25798_SUN_CHECK_INTERVAL_MS=30000` to test faster) the node reboots.
+6. **MPPT:** after a night (or cover the panel until the input drops to 0 V),
+   uncover it and look for `BQ25798: panel back, MPPT re-enabled`.
 
 > [!NOTE]
 > The driver is unit-tested against a simulated chip and compiled on every

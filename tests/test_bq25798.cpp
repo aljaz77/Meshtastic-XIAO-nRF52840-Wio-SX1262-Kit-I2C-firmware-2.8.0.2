@@ -504,14 +504,109 @@ static void testMeshtasticAdapter()
         warned |= l.find("re-applying") != std::string::npos;
     CHECK(warned);
 
-    SECTION("adapter: ship mode only on low-battery shutdown");
+    SECTION("adapter: MPPT is turned back on when the panel returns");
+    {
+        auto poll = [&]() {
+            fakeMillis += BQ25798_POLL_INTERVAL_MS;
+            batteryLevel->getBattVoltage();
+        };
+        auto mpptWrites = [&]() {
+            int n = 0;
+            for (auto &w : chip.writes)
+                n += w.first == 0x15;
+            return n;
+        };
+        auto mpptLogs = [&]() {
+            int n = 0;
+            for (auto &l : logLines)
+                n += l.find("MPPT re-enabled") != std::string::npos;
+            return n;
+        };
+        chip.regs[0x15] &= ~0x01; // night: the chip cleared EN_MPPT when VBUS dropped
+        chip.regs[0x1B] = 0x00;
+        chip.regs[0x1E] = 0x00;
+        chip.writes.clear();
+        poll();
+        CHECK_EQ(chip.regs[0x15] & 0x01, 0); // nothing to track in the dark
+        CHECK_EQ(mpptWrites(), 0);
+
+        chip.regs[0x1B] = 0x09; // morning: VBUS present + power good
+        chip.regs[0x1E] = 0x10; // ...but VBAT < VSYSMIN, the chip would refuse EN_MPPT
+        poll();
+        CHECK_EQ(chip.regs[0x15] & 0x01, 0);
+
+        chip.regs[0x1E] = 0x00; // battery above VSYSMIN
+        logLines.clear();
+        poll();
+        CHECK_EQ(chip.regs[0x15] & 0x01, 1);
+        CHECK_EQ(chip.regs[0x15] & 0xFE, 0xAA & 0xFE); // other MPPT settings untouched
+        CHECK_EQ(mpptLogs(), 1);
+
+        chip.writes.clear();
+        poll();
+        CHECK_EQ(mpptWrites(), 0); // already on: no MPPT writes every poll
+
+        chip.regs[0x15] &= ~0x01; // cleared again while the panel is still there
+        poll();
+        CHECK_EQ(chip.regs[0x15] & 0x01, 1);
+        CHECK_EQ(mpptLogs(), 1); // fixed silently, no log spam
+
+        chip.regs[0x1B] = 0x00; // next night, then next morning: logged again
+        chip.regs[0x15] &= ~0x01;
+        poll();
+        chip.regs[0x1B] = 0x09;
+        poll();
+        CHECK_EQ(chip.regs[0x15] & 0x01, 1);
+        CHECK_EQ(mpptLogs(), 2);
+    }
+
+    SECTION("adapter: wait-for-sun only reboots once the battery has recovered");
+    {
+        chip.regs[0x1B] = 0x00;
+        setAdc(chip, 3080, -15, 0, 0); // flat, dark
+        CHECK(!bq25798Level.sunCheck());
+        CHECK(!bq25798Level.sunCheck());
+
+        chip.regs[0x1B] = 0x09; // sun: charging
+        chip.regs[0x15] &= ~0x01;
+        setAdc(chip, 3400, 900, 17500, 250);
+        CHECK(!bq25798Level.sunCheck());
+        CHECK_EQ(chip.regs[0x15] & 0x01, 1); // keeps MPPT on while it waits
+
+        setAdc(chip, BQ25798_RESUME_MV + 50, 900, 17500, 250);
+        CHECK(!bq25798Level.sunCheck()); // one good reading is not enough
+        setAdc(chip, BQ25798_RESUME_MV - 10, 900, 17500, 250);
+        CHECK(!bq25798Level.sunCheck()); // a dip starts the count again
+        setAdc(chip, BQ25798_RESUME_MV + 50, 900, 17500, 250);
+        CHECK(!bq25798Level.sunCheck());
+        CHECK(bq25798Level.sunCheck()); // two in a row: reboot
+
+        chip.online = false;
+        CHECK(!bq25798Level.sunCheck()); // bus error: keep waiting, never reboot on garbage
+        chip.online = true;
+
+        chip.powerOnReset(); // charger reset while we wait: config comes back
+        setAdc(chip, 3300, 100, 6000, 80);
+        chip.regs[0x1B] = 0x09;
+        chip.regs[0x1D] = 0x01;
+        CHECK(!bq25798Level.sunCheck());
+        CHECK_EQ(chip.regs[0x10] & 0x07, 0); // watchdog off again
+        setAdc(chip, 0, 0, 0, 0);
+        CHECK(!bq25798Level.sunCheck()); // a 0 mV reading never counts
+    }
+
+    SECTION("adapter: ship mode only on low-battery shutdown, and only if enabled");
     uint8_t before = chip.regs[0x11];
     fakePower.lowBattery = false;
     notifyDeepSleep.notifyObservers(nullptr);
     CHECK_EQ(chip.regs[0x11], before); // user shutdown: leave power alone
     fakePower.lowBattery = true;
     notifyDeepSleep.notifyObservers(nullptr);
+#if BQ25798_SHIP_MODE_ON_LOW_BATTERY
     CHECK_EQ(chip.regs[0x11] & 0x07, 0x04);
+#else
+    CHECK_EQ(chip.regs[0x11], before); // default: no ship FET on the solar carrier, so no ship mode
+#endif
 }
 
 int main()

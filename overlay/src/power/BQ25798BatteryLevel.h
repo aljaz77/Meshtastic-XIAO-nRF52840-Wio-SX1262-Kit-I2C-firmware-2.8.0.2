@@ -22,7 +22,13 @@
  *   BQ25798_MIN_SYS_MV                minimum system voltage
  *   BQ25798_ENABLE_MPPT               1 = maximum power point tracking (default 1)
  *   BQ25798_IGNORE_TS                 1 = no thermistor fitted (default 0, not recommended)
- *   BQ25798_SHIP_MODE_ON_LOW_BATTERY  1 = cut power on low battery, auto-restart on sun (default 1)
+ *   BQ25798_SHIP_MODE_ON_LOW_BATTERY  1 = ship mode on low battery (default 0). Only for boards with
+ *                                     an external ship FET on SDRV; without one it does nothing.
+ *   BQ25798_WAIT_FOR_SUN_ON_LOW_BATTERY 1 = on a low-battery shutdown, sleep and check the charger
+ *                                     every few minutes; reboot once the battery has recovered
+ *                                     (default 1, nRF52 only)
+ *   BQ25798_RESUME_MV                 battery voltage that counts as recovered (default 3600)
+ *   BQ25798_SUN_CHECK_INTERVAL_MS     how often to check while waiting (default 600000 = 10 min)
  *   BQ25798_POLL_INTERVAL_MS          how often the chip is read (default 5000)
  *   BQ25798_LOG_INTERVAL_MS           how often a status line is logged (default 60000)
  */
@@ -40,6 +46,10 @@
 #include "power/BQ25798.h"
 #include "sleep.h"
 #include <Wire.h>
+#if defined(ARCH_NRF52)
+#include <nrf.h>     // NRF_WDT, NVIC_SystemReset
+#include <nrf_soc.h> // sd_power_mode_set
+#endif
 
 #ifndef BQ25798_ADDR
 #define BQ25798_ADDR 0x6B
@@ -66,7 +76,18 @@
 #define BQ25798_IGNORE_TS 0
 #endif
 #ifndef BQ25798_SHIP_MODE_ON_LOW_BATTERY
-#define BQ25798_SHIP_MODE_ON_LOW_BATTERY 1
+// Off by default: ship mode only switches an external ship FET on SDRV, and the solar carrier
+// board has none, so it would not cut power there.
+#define BQ25798_SHIP_MODE_ON_LOW_BATTERY 0
+#endif
+#ifndef BQ25798_WAIT_FOR_SUN_ON_LOW_BATTERY
+#define BQ25798_WAIT_FOR_SUN_ON_LOW_BATTERY 1
+#endif
+#ifndef BQ25798_RESUME_MV
+#define BQ25798_RESUME_MV 3600
+#endif
+#ifndef BQ25798_SUN_CHECK_INTERVAL_MS
+#define BQ25798_SUN_CHECK_INTERVAL_MS 600000
 #endif
 #ifndef BQ25798_POLL_INTERVAL_MS
 #define BQ25798_POLL_INTERVAL_MS 5000
@@ -176,6 +197,59 @@ class BQ25798BatteryLevel : public HasBatteryLevel
 
     bool isPresent() const { return present; }
 
+    /// One check while the node is shut down for low battery (see waitForSun()). Returns true
+    /// once the battery has read at least BQ25798_RESUME_MV on two checks in a row. Keeps MPPT
+    /// on and re-applies the config if the chip reset, so charging stays optimal meanwhile.
+    bool sunCheck()
+    {
+        bool reset = false;
+        if (!charger.wasReset(reset) || !charger.readStatus(status))
+            return false;
+        if (reset)
+            applyConfig();
+#if BQ25798_ENABLE_MPPT
+        bool turnedOn = false;
+        charger.keepMpptOn(status, turnedOn);
+#endif
+        charger.startAdcConversion();
+        delay(150);
+        if (!charger.readMeasurements(meas) || meas.vbatMv == 0)
+            return false;
+        if (meas.vbatMv < BQ25798_RESUME_MV) {
+            recoveredChecks = 0;
+            return false;
+        }
+        return ++recoveredChecks >= 2;
+    }
+
+#if defined(ARCH_NRF52)
+    /// Called instead of System OFF after a low-battery shutdown (from variant_shutdown(), when
+    /// cpuDeepSleep() has already put the radio to sleep and stopped BLE, Serial and Wire).
+    /// On this board the 5V pin stays powered from SYS, so the nRF52840's USB-detect wake never
+    /// fires and System OFF would be permanent until someone presses reset. Instead: sleep with
+    /// everything off, check the charger every BQ25798_SUN_CHECK_INTERVAL_MS, reboot when the
+    /// battery has recovered. Never returns.
+    void waitForSun()
+    {
+        recoveredChecks = 0;
+        for (;;) {
+            Wire.begin();
+            const bool recovered = sunCheck();
+            Wire.end();
+            if (recovered)
+                NVIC_SystemReset();
+            // The app watchdog pauses while the CPU sleeps but still counts each check, so feed
+            // every channel: nothing else runs any more.
+            if (NRF_WDT->RUNSTATUS)
+                for (uint32_t ch = 0; ch < 8; ch++)
+                    if (NRF_WDT->RREN & (1UL << ch))
+                        NRF_WDT->RR[ch] = WDT_RR_RR_Reload;
+            sd_power_mode_set(NRF_POWER_MODE_LOWPWR);
+            delay(BQ25798_SUN_CHECK_INTERVAL_MS);
+        }
+    }
+#endif
+
     /// Fill free power-metric channels: panel input, battery, system rail (see BQ25798Telemetry.h)
     bool getPowerMetrics(meshtastic_PowerMetrics &pm)
     {
@@ -248,6 +322,8 @@ class BQ25798BatteryLevel : public HasBatteryLevel
     uint32_t lastPollMs = 0;
     uint32_t lastLogMs = 0;
     bool loggedChannels = false;
+    bool mpptAnnounced = false; // logged "MPPT re-enabled" since the panel came back
+    uint8_t recoveredChecks = 0;
 
     CallbackObserver<BQ25798BatteryLevel, void *> deepSleepObserver =
         CallbackObserver<BQ25798BatteryLevel, void *>(this, &BQ25798BatteryLevel::onDeepSleep);
@@ -294,6 +370,17 @@ class BQ25798BatteryLevel : public HasBatteryLevel
             applyConfig();
         }
 
+#if BQ25798_ENABLE_MPPT
+        // EN_MPPT clears every night when the panel voltage drops; turn it back on
+        bool mpptTurnedOn = false;
+        if (!status.vbusPresent)
+            mpptAnnounced = false;
+        else if (charger.keepMpptOn(status, mpptTurnedOn) && mpptTurnedOn && !mpptAnnounced) {
+            mpptAnnounced = true;
+            LOG_INFO("BQ25798: panel back, MPPT re-enabled");
+        }
+#endif
+
         // Read the result of the previous one-shot conversion, then start the next one,
         // so polling never blocks waiting for the ADC.
         if (charger.readMeasurements(meas) && meas.vbatMv > 0)
@@ -330,6 +417,19 @@ class BQ25798BatteryLevel : public HasBatteryLevel
 };
 
 static BQ25798BatteryLevel bq25798Level;
+
+#if BQ25798_WAIT_FOR_SUN_ON_LOW_BATTERY && defined(ARCH_NRF52)
+/// Strong definition of the weak hook in src/platform/nrf52/main-nrf52.cpp. cpuDeepSleep() calls
+/// it just before System OFF. Only a low-battery shutdown with the charger present is taken over;
+/// turning the node off from the app still powers it off normally.
+void variant_shutdown()
+{
+    if (bq25798Level.isPresent() && power && power->isLowBattery()) {
+        LOG_WARN("BQ25798: low battery, sleeping until the battery reaches %u mV", (unsigned)BQ25798_RESUME_MV);
+        bq25798Level.waitForSun();
+    }
+}
+#endif
 
 /// Called from Power::setup(); claims the battery-level role if the charger is present.
 static bool bq25798Init()
