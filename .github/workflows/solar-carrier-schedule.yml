@@ -1,0 +1,23 @@
+name: Solar carrier schedule
+
+# GitHub only runs `schedule:` triggers from the default branch. This file just starts the
+# solar-carrier branch's own build workflow every 6 hours (with scheduled=true, so it only
+# builds when there is a new upstream release). It doesn't touch main's own builds.
+
+on:
+  schedule:
+    - cron: "53 */6 * * *" # 30 min after main's own check
+  workflow_dispatch:
+
+permissions:
+  actions: write
+
+jobs:
+  dispatch:
+    name: Start the solar-carrier build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dispatch build.yml on solar-carrier
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run build.yml --repo "$GITHUB_REPOSITORY" --ref solar-carrier -f scheduled=true
