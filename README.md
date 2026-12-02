@@ -1,7 +1,14 @@
 # Meshtastic for XIAO nRF52840 + Wio-SX1262: I2C edition
 
 [![Build & self-test](https://github.com/aljaz77/Meshtastic-XIAO-nRF52840-Wio-SX1262-Kit-I2C-firmware-2.8.0.2/actions/workflows/build.yml/badge.svg)](https://github.com/aljaz77/Meshtastic-XIAO-nRF52840-Wio-SX1262-Kit-I2C-firmware-2.8.0.2/actions/workflows/build.yml)
-[![Latest release](https://img.shields.io/github/v/release/aljaz77/Meshtastic-XIAO-nRF52840-Wio-SX1262-Kit-I2C-firmware-2.8.0.2?include_prereleases&label=firmware)](https://github.com/aljaz77/Meshtastic-XIAO-nRF52840-Wio-SX1262-Kit-I2C-firmware-2.8.0.2/releases)
+[![Latest release](https://img.shields.io/github/v/release/aljaz77/Meshtastic-XIAO-nRF52840-Wio-SX1262-Kit-I2C-firmware-2.8.0.2?filter=v*&include_prereleases&sort=date&display_name=tag&label=firmware)](https://github.com/aljaz77/Meshtastic-XIAO-nRF52840-Wio-SX1262-Kit-I2C-firmware-2.8.0.2/releases)
+
+> [!NOTE]
+> **Using the BQ25798 solar carrier PCB?** Use the **solar builds** instead: releases titled
+> **"Solar carrier (newest)"**, tags `solar-v…`, files named `solar-firmware-…`
+> ([list of solar builds](https://github.com/aljaz77/Meshtastic-XIAO-nRF52840-Wio-SX1262-Kit-I2C-firmware-2.8.0.2/releases?q=solar-v&expanded=true),
+> [branch `solar-carrier`](https://github.com/aljaz77/Meshtastic-XIAO-nRF52840-Wio-SX1262-Kit-I2C-firmware-2.8.0.2/tree/solar-carrier)). The plain `v…` releases described here have
+> no solar charger driver.
 
 Ready-to-flash [Meshtastic](https://meshtastic.org) firmware for the
 **Seeed Studio XIAO nRF52840 + Wio-SX1262 kit** (SKU 102010710, or the
@@ -109,7 +116,8 @@ that doesn't match your wiring.
 ### Option A: drag and drop (UF2)
 
 1. Download `firmware-seeed_xiao_nrf52840_kit_i2c-<version>.uf2` from the
-   [latest release](../../releases).
+   newest `v…` release on the [Releases page](../../releases) (not a `solar-v…` one, see the
+   note at the top).
 2. Plug the XIAO into USB and **double-tap the reset button**. A USB drive
    appears.
 3. Copy the `.uf2` file onto that drive. The board reboots into Meshtastic on
