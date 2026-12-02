@@ -7,6 +7,9 @@
 > once the battery recovers ("wait for sun"), and ship mode is off because the carrier has no
 > external ship FET. The 6-hourly check that triggers these builds lives on `main` in
 > `.github/workflows/solar-carrier-schedule.yml`; `main`'s own I2C releases are unchanged.
+>
+> **The PCB itself** (KiCad project, Gerbers/BOM/CPL for JLCPCB, assembly and first power-up
+> guide) is in [`hardware/`](hardware/).
 
 [![Build & self-test](https://github.com/aljaz77/Meshtastic-XIAO-nRF52840-Wio-SX1262-Kit-I2C-firmware-2.8.0.2/actions/workflows/build.yml/badge.svg)](https://github.com/aljaz77/Meshtastic-XIAO-nRF52840-Wio-SX1262-Kit-I2C-firmware-2.8.0.2/actions/workflows/build.yml)
 [![Latest release](https://img.shields.io/github/v/release/aljaz77/Meshtastic-XIAO-nRF52840-Wio-SX1262-Kit-I2C-firmware-2.8.0.2?include_prereleases&label=firmware)](https://github.com/aljaz77/Meshtastic-XIAO-nRF52840-Wio-SX1262-Kit-I2C-firmware-2.8.0.2/releases)
