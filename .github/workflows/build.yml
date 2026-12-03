@@ -219,6 +219,10 @@ jobs:
           g++ -std=c++17 -Wall -Wextra -Werror -DBQ25798_SHIP_MODE_ON_LOW_BATTERY=1 -I tests/stubs -I overlay/src \
             tests/test_bq25798.cpp -o "$RUNNER_TEMP/test_bq25798_ship"
           "$RUNNER_TEMP/test_bq25798_ship" | tail -1
+          # And built without cold charging (BQ25798_COLD_CHARGE=0), the other side of that switch
+          g++ -std=c++17 -Wall -Wextra -Werror -DBQ25798_COLD_CHARGE=0 -I tests/stubs -I overlay/src \
+            tests/test_bq25798.cpp -o "$RUNNER_TEMP/test_bq25798_nocold"
+          "$RUNNER_TEMP/test_bq25798_nocold" | tail -1
 
       - name: Apply overlay (BQ25798 driver) to upstream source
         run: python self/scripts/apply_overlay.py firmware --build-id "${{ needs.check.outputs.build_id }}"
@@ -267,6 +271,8 @@ jobs:
             --require-string "MPPT re-enabled" \
             --require-string "sleeping until the battery reaches" \
             --require-string "remote settings enabled" \
+            --require-string "cold charging on" \
+            --require-string "charger watchdog ran out" \
             --require-string "BQ25798: remote command from" \
             --require-string "${{ needs.check.outputs.build_id }}" "${ARGS[@]}" | tee uf2-test.txt
 
@@ -439,7 +445,7 @@ jobs:
           - \`.elf\`: debug symbols, only needed to decode crash logs
 
           ### Self-tests
-          - ✅ BQ25798 driver unit tests against a simulated charger
+          - ✅ BQ25798 driver unit tests against a simulated charger (incl. cold charging and its watchdog)
           - ✅ Pinout matches the documented wiring
           - ✅ UF2 format, nRF52840 family ID, flash layout, version string, build id, radio, I2C, BQ25798 driver & remote settings
           - ✅ OTA package integrity

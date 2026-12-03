@@ -37,8 +37,9 @@ constexpr uint8_t kChargerCtrl1 = 0x10;   // WD_RST = bit 3, WATCHDOG[2:0]
 constexpr uint8_t kChargerCtrl2 = 0x11;   // SDRV_CTRL[2:1], SDRV_DLY = bit 0
 constexpr uint8_t kChargerCtrl5 = 0x14;   // EN_IBAT = bit 5
 constexpr uint8_t kMpptCtrl = 0x15;        // EN_MPPT = bit 0
-constexpr uint8_t kNtcCtrl1 = 0x18;       // TS_IGNORE = bit 0
-constexpr uint8_t kStatus0 = 0x1B;         // PG_STAT = bit 3, VBUS_PRESENT_STAT = bit 0
+constexpr uint8_t kNtcCtrl0 = 0x17;       // JEITA_VSET[7:5], JEITA_ISETH[4:3], JEITA_ISETC[2:1]
+constexpr uint8_t kNtcCtrl1 = 0x18;       // TS_COOL[7:6], TS_WARM[5:4], TS_IGNORE = bit 0
+constexpr uint8_t kStatus0 = 0x1B;         // WD_STAT = bit 5, PG_STAT = bit 3, VBUS_PRESENT_STAT = bit 0
 constexpr uint8_t kStatus1 = 0x1C;         // CHG_STAT[7:5], VBUS_STAT[4:1]
 constexpr uint8_t kStatus2 = 0x1D;         // VBAT_PRESENT_STAT = bit 0
 constexpr uint8_t kStatus3 = 0x1E;         // VSYS_STAT = bit 4 (VBAT < VSYSMIN)
@@ -60,6 +61,11 @@ constexpr uint8_t kPartInfo = 0x48; // PN[5:3] = 3 for BQ25798, DEV_REV[2:0]
 } // namespace reg
 
 constexpr uint8_t kPartNumberBq25798 = 3;
+
+/// WATCHDOG[2:0] codes (REG0x10). Off in normal operation; 160 s while cold charging, so a hung
+/// firmware lets the chip fall back to its defaults (TS_IGNORE off = no charging below 0 C).
+constexpr uint8_t kWatchdogOff = 0;
+constexpr uint8_t kWatchdog160s = 7;
 
 enum class ChargeState : uint8_t {
     NotCharging = 0,
@@ -109,7 +115,14 @@ struct Config {
     uint16_t inputVoltageMv = 0;  // VINDPM, only used when MPPT is off
     uint16_t minSystemMv = 0;     // VSYSMIN
     bool enableMppt = true;       // let the chip track the solar panel's maximum power point
-    bool ignoreTs = false;        // only if there is NO thermistor on the TS pin (unsafe outdoors)
+    bool ignoreTs = false;        // TS_IGNORE: no thermistor fitted, or cold charging (see BQ25798Cold.h)
+    uint8_t watchdog = kWatchdogOff; // WATCHDOG[2:0]
+    // JEITA (REG0x17/0x18), register codes; the defaults are the chip's power-on values
+    uint8_t jeitaVset = 3;  // warm band voltage: 0 suspend, 1..6 = VREG -800/-600/-400/-300/-200/-100 mV, 7 = VREG
+    uint8_t jeitaIsetH = 3; // warm band current: 0 suspend, 1 = 20 %, 2 = 40 %, 3 = 100 % of ICHG
+    uint8_t jeitaIsetC = 1; // cool band current: same codes
+    uint8_t tsCool = 1;     // cool threshold: 0..3 = 5/10/15/20 C (with TI's reference NTC network)
+    uint8_t tsWarm = 1;     // warm threshold: 0..3 = 40/45/50/55 C
 };
 
 struct Status {
@@ -119,7 +132,8 @@ struct Status {
     bool vsysMin = false;        // VSYS_STAT: VBAT < VSYSMIN, SYS held at the minimum (MPPT can't run)
     ChargeState chargeState = ChargeState::NotCharging;
     uint8_t vbusType = 0;    // VBUS_STAT[3:0]
-    uint8_t tsFlags = 0;     // STATUS_4[3:0]: bit3 cold, bit2 cool, bit1 warm, bit0 hot
+    uint8_t tsFlags = 0;     // STATUS_4[3:0]: bit3 cold, bit2 cool, bit1 warm, bit0 hot (0 while TS_IGNORE)
+    bool watchdogExpired = false; // WD_STAT: the chip's I2C watchdog ran out, registers are back at defaults
     uint8_t fault0 = 0;      // non-zero = a fault is active
     uint8_t fault1 = 0;
 };
@@ -195,14 +209,25 @@ class Charger
     bool configure(const Config &cfg)
     {
         const uint8_t cells = cellCount();
-        if (cells == 0)
+        if (cells == 0 || cfg.watchdog > 7 || cfg.jeitaVset > 7 || cfg.jeitaIsetH > 3 || cfg.jeitaIsetC > 3 ||
+            cfg.tsCool > 3 || cfg.tsWarm > 3)
+            return false;
+        // Refuse anything above 4.4 V/cell before touching the chip: no lithium chemistry is
+        // charged higher, and a wrong build flag must never be able to overcharge a pack.
+        if (cfg.chargeVoltageMv && (cfg.chargeVoltageMv < 3000 || cfg.chargeVoltageMv > 4400u * cells))
+            return false;
+
+        // Order matters for cold charging. TS protection goes back on FIRST, before current and
+        // voltage are raised; it is switched off LAST, after they were lowered and the watchdog
+        // is running. A failure half-way therefore never leaves a high current without TS checks.
+        if (!cfg.ignoreTs && !updateBits(reg::kNtcCtrl1, 0x01, 0x00))
+            return false;
+        // I2C watchdog. Normally off: otherwise the chip reverts to defaults ~40 s after the MCU
+        // stops talking to it (e.g. while it sleeps); real resets are detected instead (wasReset).
+        if (!updateBits(reg::kChargerCtrl1, 0x07, cfg.watchdog))
             return false;
 
         if (cfg.chargeVoltageMv) {
-            // Refuse anything above 4.4 V/cell: no lithium chemistry is charged higher, and a
-            // wrong build flag must never be able to overcharge a pack.
-            if (cfg.chargeVoltageMv < 3000 || cfg.chargeVoltageMv > 4400u * cells)
-                return false;
             if (!write16(reg::kChargeVoltage, (cfg.chargeVoltageMv / 10) & 0x07FF))
                 return false;
         }
@@ -224,27 +249,28 @@ class Charger
                 return false;
         }
 
-        return
-            // Disable the I2C watchdog: otherwise the chip reverts to defaults ~40 s after the
-            // MCU stops talking to it (e.g. while it sleeps). We detect real resets instead.
-            updateBits(reg::kChargerCtrl1, 0x07, 0x00) &&
+        return updateBits(reg::kNtcCtrl0, 0xFE,
+                          (uint8_t)((cfg.jeitaVset << 5) | (cfg.jeitaIsetH << 3) | (cfg.jeitaIsetC << 1))) &&
+               updateBits(reg::kNtcCtrl1, 0xF0, (uint8_t)((cfg.tsCool << 6) | (cfg.tsWarm << 4))) &&
             updateBits(reg::kMpptCtrl, 0x01, cfg.enableMppt ? 0x01 : 0x00) &&
-            updateBits(reg::kNtcCtrl1, 0x01, cfg.ignoreTs ? 0x01 : 0x00) &&
             // Measure discharge current too, not only charge current
             updateBits(reg::kChargerCtrl5, 0x20, 0x20) &&
             // Skip the USB D+/D- channels (unused) to shorten ADC conversions
             updateBits(reg::kAdcDis1, 0xC0, 0xC0) &&
             // Make sure charging is enabled
-            updateBits(reg::kChargerCtrl0, 0x20, 0x20);
+            updateBits(reg::kChargerCtrl0, 0x20, 0x20) &&
+            // Last: ignore TS (see the order note above)
+            (!cfg.ignoreTs || updateBits(reg::kNtcCtrl1, 0x01, 0x01));
     }
 
-    /// Read back the settings in force (VREG, ICHG, IINDPM, VSYSMIN, EN_MPPT; the other fields
-    /// are left 0/false). EN_MPPT reads 0 at night: the chip clears it when the panel goes away.
+    /// Read back the settings in force (VREG, ICHG, IINDPM, VSYSMIN, EN_MPPT, watchdog, TS_IGNORE,
+    /// JEITA; VINDPM is left 0). EN_MPPT reads 0 at night: the chip clears it when the panel goes away.
     bool readConfig(Config &c)
     {
         uint8_t b[8]; // VSYSMIN .. IINDPM (0x00 .. 0x07)
-        uint8_t mppt;
-        if (!bus.readRegs(addr, reg::kMinSysVoltage, b, sizeof(b)) || !read8(reg::kMpptCtrl, mppt))
+        uint8_t mppt, ctrl1, ntc[2];
+        if (!bus.readRegs(addr, reg::kMinSysVoltage, b, sizeof(b)) || !read8(reg::kMpptCtrl, mppt) ||
+            !read8(reg::kChargerCtrl1, ctrl1) || !bus.readRegs(addr, reg::kNtcCtrl0, ntc, sizeof(ntc)))
             return false;
         c = Config();
         c.minSystemMv = (uint16_t)(2500 + (b[0] & 0x3F) * 250);
@@ -252,6 +278,13 @@ class Charger
         c.chargeCurrentMa = (uint16_t)((((b[3] << 8) | b[4]) & 0x01FF) * 10);
         c.inputCurrentMa = (uint16_t)((((b[6] << 8) | b[7]) & 0x01FF) * 10);
         c.enableMppt = mppt & 0x01;
+        c.watchdog = ctrl1 & 0x07;
+        c.jeitaVset = (ntc[0] >> 5) & 0x07;
+        c.jeitaIsetH = (ntc[0] >> 3) & 0x03;
+        c.jeitaIsetC = (ntc[0] >> 1) & 0x03;
+        c.tsCool = (ntc[1] >> 6) & 0x03;
+        c.tsWarm = (ntc[1] >> 4) & 0x03;
+        c.ignoreTs = ntc[1] & 0x01;
         return true;
     }
 
@@ -260,16 +293,20 @@ class Charger
     /// The caller must configure() again afterwards (the I2C watchdog is back on, too).
     bool resetRegisters() { return updateBits(reg::kTerminationCtrl, 0x40, 0x40); }
 
-    /// True if the chip lost our configuration (power-on reset, REG_RST, battery swap...).
-    /// configure() sets WATCHDOG=0; any non-zero value means it came back with defaults.
-    bool wasReset(bool &reset)
+    /// True if the chip lost our configuration: a power-on reset or REG_RST (WATCHDOG is back at
+    /// its 40 s default instead of what configure() wrote, `expectedWatchdog`), or the I2C watchdog
+    /// ran out while cold charging (WD_STAT; that resets the settings but not the WATCHDOG field).
+    bool wasReset(uint8_t expectedWatchdog, bool &reset)
     {
-        uint8_t v;
-        if (!read8(reg::kChargerCtrl1, v))
+        uint8_t v, st0;
+        if (!read8(reg::kChargerCtrl1, v) || !read8(reg::kStatus0, st0))
             return false;
-        reset = (v & 0x07) != 0;
+        reset = (v & 0x07) != expectedWatchdog || (st0 & 0x20);
         return true;
     }
+
+    /// WD_RST: restart the I2C watchdog timer (only needed while it is on, i.e. cold charging)
+    bool feedWatchdog() { return updateBits(reg::kChargerCtrl1, 0x08, 0x08); }
 
     /// Start one ADC conversion of all channels (14-bit, ~100 ms). The chip clears ADC_EN
     /// when done; results stay readable until the next conversion. One-shot instead of
@@ -283,6 +320,7 @@ class Charger
         if (!bus.readRegs(addr, reg::kStatus0, st, sizeof(st)) || !bus.readRegs(addr, reg::kFault0, f, sizeof(f)))
             return false;
         s.vbusPresent = st[0] & 0x01;
+        s.watchdogExpired = st[0] & 0x20;
         s.powerGood = st[0] & 0x08;
         s.chargeState = (ChargeState)((st[1] >> 5) & 0x07);
         s.vbusType = (st[1] >> 1) & 0x0F;

@@ -143,10 +143,11 @@ PCB.
 | **Battery reporting** | Battery voltage, %, *charging* and *external power* in the Meshtastic app come from the BQ25798's 1 mV ADC instead of the XIAO's resistor divider. "External power" means the panel is delivering usable power (the chip's *power good*), not just any voltage. |
 | **MPPT on** | The chip tracks the panel's best operating point, so you get the most charge out of a weak or partly shaded panel. |
 | **Safe defaults** | Charge current is set to **1.5 A** (total, shared by the parallel cells; the board's PROG resistor alone gives 1 A). Charge voltage and input limits stay at what your **PROG resistor** sets in hardware, unless you override them (see below). The firmware refuses any charge voltage above 4.4 V per cell. |
-| **Self-healing config** | The chip's I2C watchdog is turned off so settings don't revert while the MCU sleeps. If the chip does reset (brown-out, battery swap), the firmware notices and re-applies the settings. |
+| **Self-healing config** | The chip's I2C watchdog is turned off so settings don't revert while the MCU sleeps (except while cold charging, see below). If the chip does reset (brown-out, battery swap, watchdog), the firmware notices and re-applies the settings. |
+| **Cold charging** | On its own the charger stops below about 0 °C (board temperature, from the NTC). With this firmware the node keeps charging **slowly between −10 °C and about +2 °C: 100 mA total, only up to 4.0 V**, so a cold but sunny winter day still tops the cells up. Above about +5 °C, or below −10 °C, the chip's normal temperature limits are back in charge. While cold charging the firmware tells the chip to ignore the NTC and runs the chip's I2C watchdog (160 s, fed on every reading): if the firmware ever hangs, the chip resets to its defaults within 160 s, which means "no charging below 0 °C" again. The log shows `BQ25798: cold charging on (board -3C): 100mA to 4000mV ...`. See the trade-off note below. |
 | **Low-power measurements** | The ADC runs one conversion per reading (every 5 s) instead of continuously, and polling never blocks. |
 | **Power telemetry** | Solar panel, battery and system voltage/current are sent as Meshtastic **power metrics**, so you can watch them in the app and graph them over time. See [Power telemetry](#power-telemetry) below. |
-| **Remote settings** | Charge current/voltage, input current, minimum system voltage and MPPT can be changed from another node with `bq ...` direct messages, saved to flash. See [Remote settings over the mesh](#remote-settings-over-the-mesh). |
+| **Remote settings** | Charge current/voltage, input current, minimum system voltage, MPPT, cold charging and the chip's temperature (JEITA) behaviour can be changed from another node with `bq ...` direct messages, saved to flash. See [Remote settings over the mesh](#remote-settings-over-the-mesh). |
 | **Status log** | Once a minute the serial log shows a line such as:<br>`BQ25798: bat 3912mV 250mA \| in 18230mV 90mA \| sys 3922mV \| Fast charge (CC) \| die 31C`<br>plus warnings for battery-temperature limits and faults. |
 | **MPPT every morning** | The BQ25798 clears its MPPT bit every night when the panel voltage drops (datasheet 7.3.6.3) and refuses it while the battery is below VSYSMIN. The firmware turns it back on as soon as the panel is back and the battery is above VSYSMIN, and logs `BQ25798: panel back, MPPT re-enabled` once per morning. |
 | **Restarts with the sun** | On nRF52, Meshtastic's low-battery shutdown is permanent until someone presses reset, so a solar node that drains overnight would stay dead. Instead, on a low-battery shutdown the firmware puts the radio, BLE and peripherals to sleep and **checks the charger every 10 minutes** (`BQ25798: low battery, sleeping until the battery reaches 3600 mV`). Once the battery has read at least 3.6 V twice in a row, the XIAO reboots and runs normally. Turning the node off from the app still powers it off for good. |
@@ -203,6 +204,11 @@ All settings are optional build flags. `0` means "keep the hardware default".
 | `BQ25798_WAIT_FOR_SUN_ON_LOW_BATTERY` | 1 | The "restart with the sun" behaviour above (nRF52) |
 | `BQ25798_RESUME_MV` | 3600 | Battery voltage that counts as recovered |
 | `BQ25798_SUN_CHECK_INTERVAL_MS` | 600000 | How often to check while waiting (10 min) |
+| `BQ25798_COLD_CHECK_INTERVAL_MS` | 120000 | The same while cold charging (2 min, must stay well below the 160 s charger watchdog) |
+| `BQ25798_COLD_CHARGE` | 1 | Slow charging below the chip's 0 °C cutoff (see *Cold charging* above) |
+| `BQ25798_COLD_MIN_C` | -10 | Lowest board temperature to charge at, -20..0 °C |
+| `BQ25798_COLD_CHARGE_MA` | 100 | Charge current while cold, 50-300 mA total |
+| `BQ25798_COLD_CHARGE_MV` | 4000 | Charge voltage while cold, 3600-4100 mV **per cell** (never above the normal charge voltage) |
 | `BQ25798_SHIP_MODE_ON_LOW_BATTERY` | 0 | Ship mode on low battery; only for boards with an external ship FET |
 | `BQ25798_POLL_INTERVAL_MS` / `BQ25798_LOG_INTERVAL_MS` | 5000 / 60000 | Read and log intervals |
 | `HAS_BQ25798` | 1 | Set to 0 to leave the driver out |
@@ -235,7 +241,40 @@ reboots and firmware updates, and take precedence over the build flags above.
 | `bq ichg default` | One setting back to the firmware default (works for every setting) |
 | `bq reset` | Everything back to the firmware defaults, saved settings deleted |
 | `bq version` | Which solar build the node runs, e.g. `solar build 0dbe813` |
-| `bq help` | The command list |
+| `bq help` / `bq help temp` | The command list / the temperature commands below |
+
+Temperature and cold charging:
+
+| Message | What it does |
+| ------- | ------------ |
+| `bq temp` | Board temperature (from the NTC), what the charger does at that temperature, and the settings below |
+| `bq cold off` / `bq cold on` | Cold charging (default on) |
+| `bq coldmin -5` | Lowest temperature to charge at, -20..0 °C (default -10) |
+| `bq coldma 150` | Charge current while cold, 50-300 mA (default 100) |
+| `bq coldmv 3900` | Charge voltage while cold, 3600-4100 mV per cell (default 4000; never above `vreg`) |
+| `bq tscool 5` | Where the "cool" band starts: 5, 10, 15 or 20 °C (default 10) |
+| `bq tswarm 50` | Where the "warm" band starts: 40, 45, 50 or 55 °C (default 45) |
+| `bq jeitac 40` | Current in the cool band: 0 (no charging), 20, 40 or 100 % (default 20) |
+| `bq jeitah 40` | Current in the warm band: 0, 20, 40 or 100 % (default 100) |
+| `bq jeitav 200` | Charge voltage in the warm band, mV below `vreg`: 800, 600, 400, 300, 200, 100, 0, or `off` (no charging) (default 400) |
+
+The hot cutoff (about 60 °C) and the lowest charging temperature (-20 °C) can't be changed by
+command. The °C values for `tscool`/`tswarm` are TI's nominal ones; with this board's NTC network
+they come out roughly 1 °C higher. `bq temp` answers e.g.
+
+```
+board -3C (TS 75.2%) | cold charging 100mA
+cold on min -10C 100mA 4000mV/cell | cool<10C 20% warm>45C 100% -400mV
+```
+
+> [!NOTE]
+> **The trade-off of cold charging.** Most 18650 datasheets allow charging only from 0 °C up.
+> Below that, charging can plate lithium metal on the anode, which costs capacity and, in the
+> worst case, makes a cell unsafe. The risk grows with current and with how full the cell is,
+> which is why cold charging uses a very small current (100 mA shared by 4 cells, about C/60) and
+> stops at 4.0 V. That keeps the risk low, but not zero. The NTC measures the board, which in
+> the sun can be warmer than the cells. If you'd rather not take that risk, send `bq cold off`
+> (or build with `BQ25798_COLD_CHARGE=0`), and charging stops below 0 °C as the chip intends.
 
 The node answers with a direct message, e.g.
 
@@ -284,7 +323,8 @@ and `BQ25798_REMOTE_MAX_INPUT_CURRENT_MA` change the upper limits (2000 / 1500).
 3. **TS thermistor**: put a 10 kΩ NTC on the cell, with the bias network from
    REGN per the datasheet. Without a valid TS voltage the chip won't charge.
    Lithium cells must not be charged below 0 °C, which matters on an outdoor
-   solar node. `BQ25798_IGNORE_TS=1` exists, but it removes that protection.
+   solar node (the firmware's cold charging relies on this NTC too).
+   `BQ25798_IGNORE_TS=1` exists, but it removes that protection.
 4. **ILIM_HIZ**: fit the resistor that sets the hardware input-current limit.
 5. **/CE** to GND through a resistor, so charging is enabled. **QON**: an
    optional button; it also wakes the board from ship mode. **INT / STAT**:

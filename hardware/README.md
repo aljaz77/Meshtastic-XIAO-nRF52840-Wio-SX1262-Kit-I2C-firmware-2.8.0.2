@@ -31,13 +31,19 @@ get battery %, solar/battery telemetry and automatic recovery after a flat night
 
   | Board temperature | Charging |
   |---|---|
-  | below 0 °C | stopped (restarts at ~3 °C) |
+  | below −10 °C | stopped |
+  | −10 to 0 °C | **solar firmware only:** slow "cold charging", 0.1 A total, only to 4.0 V. Without it (or with `bq cold off`): stopped, restarts at ~3 °C |
   | 0–10 °C | 20 % of the set current |
   | 10–45 °C | normal, to 4.2 V |
   | 45–60 °C | full current, but only to 3.8 V |
   | above 60 °C | stopped |
 
-  The node keeps running from the battery at any temperature; only charging stops.
+  The node keeps running from the battery at any temperature; only charging stops. Charging
+  below 0 °C is outside most 18650 specs: the small current and the 4.0 V limit keep the risk of
+  lithium plating low, not zero, so cold charging can be switched off. The bands from 0 °C up,
+  and cold charging, can be changed remotely, see
+  [Remote settings over the mesh](../README.md#remote-settings-over-the-mesh). With this board's
+  NTC network the chip's own thresholds sit about 1–2 °C above the nominal values shown.
 - **Extras.** An I2C header for sensors, a GPS header, a WAKE button, and an optional charge LED.
 
 ## Specifications

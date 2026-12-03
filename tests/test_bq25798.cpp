@@ -78,9 +78,26 @@ struct FakeBQ25798 : TwoWire::Device {
         regs[0x11] = 0x78;                   // SDRV_CTRL idle
         regs[0x14] = 0x16;                   // EN_IBAT off
         regs[0x15] = 0xAA;                   // MPPT off
-        regs[0x18] = 0x54;                   // TS_IGNORE off
+        regs[0x17] = 0x7A;                   // JEITA: VREG-400mV warm, 100 % warm, 20 % cool
+        regs[0x18] = 0x54;                   // TS_COOL 10 C, TS_WARM 45 C, TS_IGNORE off
+        regs[0x1B] |= 0x20;                  // WD_STAT: starts in default mode, watchdog expired
         regs[0x2E] = 0x30;
         regs[0x48] = 0x19;                   // PN = 3 (BQ25798), rev 1
+    }
+    /// The I2C watchdog ran out: settings back to defaults, except the WATCHDOG field (not reset by
+    /// WATCHDOG, datasheet REG0x10); readings and status stay, WD_STAT is set.
+    void watchdogExpires()
+    {
+        const uint8_t ctrl1 = regs[0x10];
+        uint8_t adc[0x43 - 0x31];
+        memcpy(adc, regs + 0x31, sizeof(adc));
+        uint8_t st[7];
+        memcpy(st, regs + 0x1B, sizeof(st));
+        powerOnReset();
+        memcpy(regs + 0x31, adc, sizeof(adc));
+        memcpy(regs + 0x1B, st, sizeof(st));
+        regs[0x10] = ctrl1 & ~0x08;
+        regs[0x1B] |= 0x20;
     }
     void set16(uint8_t r, uint16_t v)
     {
@@ -94,6 +111,9 @@ struct FakeBQ25798 : TwoWire::Device {
     {
         writes.push_back({r, v});
         regs[r] = v;
+        regs[0x1B] &= ~0x20; // any write puts the chip in host mode (WD_STAT clears)
+        if (r == 0x10)
+            regs[0x10] &= ~0x08; // WD_RST goes back to 0 by itself
         if (r == 0x09 && (v & 0x40)) {
             const bool wasOnline = online;
             uint8_t adc[0x43 - 0x31];
@@ -273,14 +293,114 @@ static void testDriver()
         DirectBus b(c);
         Charger ch(b);
         bool reset = false;
-        CHECK(ch.wasReset(reset));
+        CHECK(ch.wasReset(kWatchdogOff, reset));
         CHECK(reset); // fresh chip = defaults
         CHECK(ch.configure(Config{}));
-        CHECK(ch.wasReset(reset));
+        CHECK(ch.wasReset(kWatchdogOff, reset));
         CHECK(!reset);
         c.powerOnReset();
-        CHECK(ch.wasReset(reset));
+        CHECK(ch.wasReset(kWatchdogOff, reset));
         CHECK(reset);
+
+        // Cold charging: watchdog on at 160 s is expected, not a reset; its expiry is one
+        Config cold;
+        cold.watchdog = kWatchdog160s;
+        CHECK(ch.configure(cold));
+        CHECK_EQ(c.regs[0x10] & 0x07, 7);
+        CHECK(ch.wasReset(kWatchdog160s, reset));
+        CHECK(!reset);
+        CHECK(ch.wasReset(kWatchdogOff, reset));
+        CHECK(reset); // not what we wrote
+        c.watchdogExpires();
+        CHECK(ch.wasReset(kWatchdog160s, reset));
+        CHECK(reset); // WATCHDOG field unchanged, but WD_STAT says it ran out
+        Status s;
+        CHECK(ch.readStatus(s));
+        CHECK(s.watchdogExpired);
+        CHECK(ch.configure(cold)); // any write: host mode again
+        CHECK(ch.wasReset(kWatchdog160s, reset));
+        CHECK(!reset);
+        c.writes.clear();
+        CHECK(ch.feedWatchdog());
+        CHECK_EQ(c.writes.size(), 1);
+        CHECK_EQ(c.writes[0].first, 0x10);
+        CHECK_EQ(c.writes[0].second & 0x0F, 0x0F); // WD_RST + 160 s
+    }
+
+    SECTION("JEITA and TS_IGNORE: encoding, read-back and write order");
+    {
+        FakeBQ25798 c;
+        DirectBus b(c);
+        Charger ch(b);
+        Config cfg;
+        CHECK(ch.configure(cfg));
+        CHECK_EQ(c.regs[0x17], 0x7A); // chip defaults written back unchanged
+        CHECK_EQ(c.regs[0x18], 0x54);
+        cfg.jeitaVset = 0;  // suspend when warm
+        cfg.jeitaIsetH = 2; // 40 %
+        cfg.jeitaIsetC = 0; // suspend when cool
+        cfg.tsCool = 3;     // 20 C
+        cfg.tsWarm = 0;     // 40 C
+        CHECK(ch.configure(cfg));
+        CHECK_EQ(c.regs[0x17], (0 << 5) | (2 << 3) | (0 << 1));
+        CHECK_EQ(c.regs[0x18], (3 << 6) | (0 << 4) | 0x04);
+        Config back;
+        CHECK(ch.readConfig(back));
+        CHECK_EQ(back.jeitaVset, 0);
+        CHECK_EQ(back.jeitaIsetH, 2);
+        CHECK_EQ(back.jeitaIsetC, 0);
+        CHECK_EQ(back.tsCool, 3);
+        CHECK_EQ(back.tsWarm, 0);
+        CHECK(!back.ignoreTs);
+        CHECK_EQ(back.watchdog, 0);
+
+        Config bad;
+        bad.jeitaIsetC = 4;
+        CHECK(!ch.configure(bad));
+        bad = Config();
+        bad.watchdog = 8;
+        CHECK(!ch.configure(bad));
+
+        // Entering cold mode: current/voltage lowered and watchdog on BEFORE TS is ignored
+        Config cold;
+        cold.chargeCurrentMa = 100;
+        cold.chargeVoltageMv = 4000;
+        cold.ignoreTs = true;
+        cold.watchdog = kWatchdog160s;
+        c.writes.clear();
+        CHECK(ch.configure(cold));
+        CHECK_EQ(c.regs[0x18] & 0x01, 1);
+        int ichgAt = -1, wdAt = -1, ignoreAt = -1;
+        for (size_t i = 0; i < c.writes.size(); i++) {
+            if (c.writes[i].first == 0x04)
+                ichgAt = (int)i;
+            if (c.writes[i].first == 0x10 && (c.writes[i].second & 0x07) == 7)
+                wdAt = (int)i;
+            if (c.writes[i].first == 0x18 && (c.writes[i].second & 0x01))
+                ignoreAt = (int)i;
+        }
+        CHECK(ichgAt >= 0 && wdAt >= 0 && ignoreAt > ichgAt && ignoreAt > wdAt);
+        CHECK(ch.readConfig(back));
+        CHECK(back.ignoreTs);
+        CHECK_EQ(back.watchdog, 7);
+
+        // Leaving: TS checked again BEFORE the current goes back up
+        Config normal;
+        normal.chargeCurrentMa = 1500;
+        normal.chargeVoltageMv = 4200;
+        c.writes.clear();
+        CHECK(ch.configure(normal));
+        int tsAt = -1;
+        ichgAt = -1;
+        for (size_t i = 0; i < c.writes.size(); i++) {
+            if (c.writes[i].first == 0x18 && !(c.writes[i].second & 0x01) && tsAt < 0)
+                tsAt = (int)i;
+            if (c.writes[i].first == 0x04)
+                ichgAt = (int)i;
+        }
+        CHECK(tsAt >= 0 && ichgAt > tsAt);
+        CHECK_EQ(c.regs[0x18] & 0x01, 0);
+        CHECK_EQ(c.regs[0x10] & 0x07, 0);
     }
 
     SECTION("ADC readout (big-endian, signed currents, scaling)");
@@ -772,7 +892,7 @@ static void testSettingsParser()
         encodeOverrides(wild, rec);
         CHECK(!decodeOverrides(rec, sizeof(rec), 1, untouched));
         wild = o;
-        wild.mask = 0x80; // unknown field
+        wild.mask = 0x8000; // unknown field
         encodeOverrides(wild, rec);
         CHECK(!decodeOverrides(rec, sizeof(rec), 1, untouched));
     }
@@ -935,6 +1055,538 @@ static void testRemoteCommands()
     chip.regs[0x20] = 0;
 }
 
+// ---------------------------------------------------------------------------------------
+// Cold charging: TS -> temperature, the on/off decision, the settings, and the adapter
+// ---------------------------------------------------------------------------------------
+/// TS % of REGN for a board temperature, with the board's network (inverse of tsPercentToCelsius)
+static float tsPercentFor(float c, const bq25798::NtcNetwork &n = bq25798::NtcNetwork())
+{
+    const float rNtc = n.r25 * expf(n.beta * (1.0f / (c + 273.15f) - 1.0f / 298.15f));
+    const float rLow = 1.0f / (1.0f / rNtc + 1.0f / n.rParallel);
+    return 100.0f * rLow / (rLow + n.rTop);
+}
+static void setBoardTemp(FakeBQ25798 &chip, float c)
+{
+    chip.set16(0x3F, (uint16_t)lroundf(tsPercentFor(c) / 0.0976563f));
+}
+static bool near(float a, float b, float tol)
+{
+    return fabsf(a - b) <= tol;
+}
+
+static void testColdLogic()
+{
+    using namespace bq25798;
+
+    SECTION("cold: TS % -> C matches the datasheet points with TI's reference network");
+    {
+        NtcNetwork ti; // datasheet: RT1 5.24 k, RT2 30.31 k, 103AT (B 3435)
+        ti.rTop = 5240;
+        ti.rParallel = 30310;
+        ti.beta = 3435;
+        float c = 99;
+        // Beta model vs. the 103AT table: within ~1 C at these points
+        CHECK(tsPercentToCelsius(73.3f, c, ti) && near(c, 0, 1.2f));   // VT1, 0 C
+        CHECK(tsPercentToCelsius(68.4f, c, ti) && near(c, 10, 1.2f));  // TS_COOL default, 10 C
+        CHECK(tsPercentToCelsius(44.8f, c, ti) && near(c, 45, 1.2f));  // TS_WARM default, 45 C
+        CHECK(tsPercentToCelsius(34.2f, c, ti) && near(c, 60, 1.2f));  // VT5, 60 C
+    }
+
+    SECTION("cold: board network (5.1 k / 30 k / 10 k B3380)");
+    {
+        float c = 99;
+        CHECK(tsPercentToCelsius(73.3f, c) && near(c, 1.6f, 0.3f)); // the chip's cold cutoff on this board
+        CHECK(tsPercentToCelsius(72.0f, c) && near(c, 4.3f, 0.3f)); // and where it resumes
+        CHECK(tsPercentToCelsius(tsPercentFor(-10), c) && near(c, -10, 0.05f));
+        CHECK(tsPercentToCelsius(tsPercentFor(25), c) && near(c, 25, 0.05f));
+        float prev = 200;
+        bool falling = true;
+        for (float p = 20; p < 84; p += 0.5f) {
+            CHECK(tsPercentToCelsius(p, c));
+            falling &= c < prev;
+            prev = c;
+        }
+        CHECK(falling); // higher TS % = colder
+        c = 42;
+        CHECK(!tsPercentToCelsius(0, c));      // TS not measured
+        CHECK(!tsPercentToCelsius(0.5f, c));   // shorted NTC
+        CHECK(!tsPercentToCelsius(85.5f, c));  // open NTC: only R8 left (85.47 %)
+        CHECK(!tsPercentToCelsius(84.0f, c));  // colder than -40 C: not believable
+        CHECK(!tsPercentToCelsius(99.5f, c));
+        CHECK(!tsPercentToCelsius(NAN, c));
+        CHECK_EQ(c, 42); // untouched on failure
+    }
+
+    SECTION("cold: when cold mode starts and stops (hysteresis)");
+    {
+        ColdInputs in;
+        in.enabled = true;
+        in.inputPresent = true;
+        in.tempValid = true;
+        in.coldMinC = -10;
+        auto at = [&](bool now, float c) {
+            in.tempC = c;
+            return nextColdActive(now, in);
+        };
+        CHECK(!at(false, 2.0f));   // still the chip's own range
+        CHECK(at(false, 1.9f));    // starts just above the chip's cutoff
+        CHECK(at(false, -5));
+        CHECK(at(true, 4.9f));     // stays on until clearly warmer
+        CHECK(!at(true, 5.1f));
+        CHECK(at(true, -9.9f));    // down to coldmin
+        CHECK(!at(true, -10.1f));  // below it: off
+        CHECK(!at(false, -9.5f));  // and only back on 1 C above it
+        CHECK(at(false, -8.9f));
+        in.coldMinC = -40;         // a corrupt setting can't go below the -20 C floor
+        CHECK(!at(true, -20.5f));
+        CHECK(!at(false, -19.5f));
+        CHECK(at(false, -18.9f));
+        in.coldMinC = -10;
+        in.tempC = -3;
+        in.enabled = false;
+        CHECK(!nextColdActive(true, in));
+        in.enabled = true;
+        in.inputPresent = false; // dark: nothing to charge from
+        CHECK(!nextColdActive(true, in));
+        in.inputPresent = true;
+        in.tempValid = false;    // fail safe
+        CHECK(!nextColdActive(true, in));
+    }
+
+    SECTION("cold: settings commands, limits and defaults");
+    {
+        Overrides cur;
+        Settings def;
+        Command c = parseCommand("bq cold off", cur, def, 1);
+        CHECK(c.action == Action::Set && (c.next.mask & field::kColdCharge) && !c.next.values.coldCharge);
+        CHECK(has(c.message, "cold off"));
+        c = parseCommand("bq cold maybe", cur, def, 1);
+        CHECK(c.action == Action::Error);
+        c = parseCommand("bq coldmin -15", cur, def, 1);
+        CHECK(c.action == Action::Set && c.next.values.coldMinC == -15);
+        c = parseCommand("bq coldmin -20C", cur, def, 1);
+        CHECK(c.action == Action::Set && c.next.values.coldMinC == -20);
+        c = parseCommand("bq coldmin -21", cur, def, 1);
+        CHECK(c.action == Action::Error && has(c.message, "-20 to 0"));
+        c = parseCommand("bq coldmin 1", cur, def, 1);
+        CHECK(c.action == Action::Error);
+        c = parseCommand("bq coldmin -5.5", cur, def, 1);
+        CHECK(c.action == Action::Error);
+        c = parseCommand("bq coldmin", cur, def, 1);
+        CHECK(c.action == Action::Error);
+        c = parseCommand("bq coldma 200", cur, def, 1);
+        CHECK(c.action == Action::Set && c.next.values.coldChargeMa == 200);
+        c = parseCommand("bq coldma 0.05a", cur, def, 1);
+        CHECK(c.action == Action::Set && c.next.values.coldChargeMa == 50);
+        c = parseCommand("bq coldma 301", cur, def, 1);
+        CHECK(c.action == Action::Error && has(c.message, "50-300 mA"));
+        c = parseCommand("bq coldma 40", cur, def, 1);
+        CHECK(c.action == Action::Error);
+        c = parseCommand("bq coldmv 3.9v", cur, def, 1);
+        CHECK(c.action == Action::Set && c.next.values.coldChargeMvPerCell == 3900);
+        CHECK(has(c.message, "3900mV per cell"));
+        c = parseCommand("bq coldmv 4200", cur, def, 1);
+        CHECK(c.action == Action::Error && has(c.message, "3600-4100 mV per cell"));
+        c = parseCommand("bq coldmv 3599", cur, def, 1);
+        CHECK(c.action == Action::Error);
+
+        c = parseCommand("bq tscool 5", cur, def, 1);
+        CHECK(c.action == Action::Set && c.next.values.tsCool == 0 && has(c.message, "cool below 5C"));
+        c = parseCommand("bq tscool 12", cur, def, 1);
+        CHECK(c.action == Action::Error && has(c.message, "5, 10, 15 or 20"));
+        c = parseCommand("bq tswarm 55", cur, def, 1);
+        CHECK(c.action == Action::Set && c.next.values.tsWarm == 3 && has(c.message, "warm above 55C"));
+        c = parseCommand("bq tswarm 60", cur, def, 1);
+        CHECK(c.action == Action::Error); // can't move hot protection
+        c = parseCommand("bq jeitac 0", cur, def, 1);
+        CHECK(c.action == Action::Set && c.next.values.jeitaIsetC == 0 && has(c.message, "no charging when cool"));
+        c = parseCommand("bq jeitac 40", cur, def, 1);
+        CHECK(c.action == Action::Set && c.next.values.jeitaIsetC == 2 && has(c.message, "40% current when cool"));
+        c = parseCommand("bq jeitah off", cur, def, 1);
+        CHECK(c.action == Action::Set && c.next.values.jeitaIsetH == 0);
+        c = parseCommand("bq jeitah 100", cur, def, 1);
+        CHECK(c.action == Action::Set && c.next.values.jeitaIsetH == 3);
+        c = parseCommand("bq jeitah 50", cur, def, 1);
+        CHECK(c.action == Action::Error);
+        c = parseCommand("bq jeitav off", cur, def, 1);
+        CHECK(c.action == Action::Set && c.next.values.jeitaVset == 0 && has(c.message, "no charging when warm"));
+        c = parseCommand("bq jeitav 100", cur, def, 1);
+        CHECK(c.action == Action::Set && c.next.values.jeitaVset == 6 && has(c.message, "vreg -100mV"));
+        c = parseCommand("bq jeitav 0", cur, def, 1);
+        CHECK(c.action == Action::Set && c.next.values.jeitaVset == 7);
+        c = parseCommand("bq jeitav 500", cur, def, 1);
+        CHECK(c.action == Action::Error);
+
+        Overrides changed;
+        changed.mask = field::kTsCool | field::kMppt;
+        changed.values.tsCool = 3;
+        changed.values.mppt = false;
+        c = parseCommand("bq tscool default", changed, def, 1);
+        CHECK(c.action == Action::Set && c.next.mask == field::kMppt); // only that one bit cleared
+        CHECK(has(c.message, "cool below 10C (default)"));
+        c = parseCommand("bq cold default", changed, def, 1);
+        CHECK(c.action == Action::Set && c.next.mask == (field::kTsCool | field::kMppt));
+
+        c = parseCommand("bq help temp", cur, def, 1);
+        CHECK(c.action == Action::HelpTemp);
+        c = parseCommand("bq temp", cur, def, 1);
+        CHECK(c.action == Action::Temp);
+        c = parseCommand("bq temp 5", cur, def, 1);
+        CHECK(c.action == Action::Error);
+        CHECK(strlen(kHelpText) < 200);
+        CHECK(strlen(kHelpTempText) < 200);
+        CHECK(has(kHelpText, "help temp"));
+        CHECK(has(kHelpTempText, "coldmin"));
+        CHECK(has(kHelpTempText, "jeitav"));
+    }
+
+    SECTION("cold: flash record keeps every field; version-1 records still load");
+    {
+        Overrides o;
+        o.mask = field::kAll;
+        o.values.chargeVoltageMv = 4100;
+        o.values.chargeCurrentMa = 1200;
+        o.values.inputCurrentMa = 1000;
+        o.values.minSystemMv = 3250;
+        o.values.mppt = false;
+        o.values.coldCharge = false;
+        o.values.coldMinC = -17;
+        o.values.coldChargeMa = 220;
+        o.values.coldChargeMvPerCell = 3800;
+        o.values.tsCool = 3;
+        o.values.tsWarm = 0;
+        o.values.jeitaIsetC = 2;
+        o.values.jeitaIsetH = 1;
+        o.values.jeitaVset = 6;
+        uint8_t rec[kSettingsRecordSize];
+        encodeOverrides(o, rec);
+        Overrides b;
+        CHECK(decodeOverrides(rec, sizeof(rec), 1, b));
+        CHECK_EQ(b.mask, field::kAll);
+        CHECK(!b.values.mppt && !b.values.coldCharge);
+        CHECK_EQ(b.values.coldMinC, -17);
+        CHECK_EQ(b.values.coldChargeMa, 220);
+        CHECK_EQ(b.values.coldChargeMvPerCell, 3800);
+        CHECK_EQ(b.values.tsCool, 3);
+        CHECK_EQ(b.values.tsWarm, 0);
+        CHECK_EQ(b.values.jeitaIsetC, 2);
+        CHECK_EQ(b.values.jeitaIsetH, 1);
+        CHECK_EQ(b.values.jeitaVset, 6);
+        CHECK_EQ(b.values.minSystemMv, 3250);
+
+        Overrides bad = o;
+        bad.values.coldMinC = -25; // below the floor
+        encodeOverrides(bad, rec);
+        CHECK(!decodeOverrides(rec, sizeof(rec), 1, b));
+        bad = o;
+        bad.values.coldChargeMa = 500;
+        encodeOverrides(bad, rec);
+        CHECK(!decodeOverrides(rec, sizeof(rec), 1, b));
+        bad = o;
+        bad.values.jeitaIsetC = 4;
+        encodeOverrides(bad, rec);
+        CHECK(!decodeOverrides(rec, sizeof(rec), 1, b));
+
+        // A record saved by the previous firmware (version 1, 18 bytes): ichg 1200, mppt off
+        uint8_t v1[kSettingsRecordSizeV1] = {0x42, 0x51, 0x39, 0x38, 1, field::kChargeCurrent | field::kMppt, 0, 0,
+                                             0, 0, 0xB0, 0x04, 0, 0, 0, 0, 0, 0};
+        const uint16_t sum = fletcher16(v1, 16);
+        v1[16] = (uint8_t)(sum & 0xFF);
+        v1[17] = (uint8_t)(sum >> 8);
+        Overrides old;
+        CHECK(decodeOverrides(v1, sizeof(v1), 1, old));
+        CHECK_EQ(old.mask, field::kChargeCurrent | field::kMppt);
+        CHECK_EQ(old.values.chargeCurrentMa, 1200);
+        CHECK(!old.values.mppt);
+        CHECK(old.values.coldCharge == (BQ25798_COLD_CHARGE != 0)); // new fields: defaults
+        v1[5] = 0x20; // a v1 record can't carry the new fields
+        const uint16_t sum2 = fletcher16(v1, 16);
+        v1[16] = (uint8_t)(sum2 & 0xFF);
+        v1[17] = (uint8_t)(sum2 >> 8);
+        CHECK(!decodeOverrides(v1, sizeof(v1), 1, old));
+    }
+}
+
+static void testColdCharging()
+{
+    const unsigned defIchg = BQ25798_CHARGE_CURRENT_MA ? BQ25798_CHARGE_CURRENT_MA : 1000;
+    char reply[200];
+
+    FakeBQ25798 chip;
+    Wire.dev = &chip;
+    Wire.devAddr = 0x6B;
+    setAdc(chip, 3700, 300, 18000, 100);
+    chip.regs[0x1B] = 0x09; // panel in, power good
+    chip.regs[0x1C] = 3 << 5;
+    chip.regs[0x1D] = 0x01;
+    fakeFs.files.clear();
+    fakePower.lowBattery = false;
+    CHECK(bq25798HandleCommand("bq reset", reply, sizeof(reply))); // clean slate, adopts this chip
+    auto poll = [&]() {
+        fakeMillis += BQ25798_POLL_INTERVAL_MS;
+        bq25798Level.getBattVoltage();
+    };
+    auto logged = [&](const char *s) {
+        for (auto &l : logLines)
+            if (l.find(s) != std::string::npos)
+                return true;
+        return false;
+    };
+    poll();
+
+#if BQ25798_COLD_CHARGE
+    SECTION("cold adapter: warm board -> normal charging, watchdog off");
+    setBoardTemp(chip, 20);
+    poll();
+    poll();
+    CHECK(!bq25798Level.isColdCharging());
+    CHECK_EQ(chip.regs[0x18] & 0x01, 0);
+    CHECK_EQ(chip.regs[0x10] & 0x07, 0);
+    CHECK_EQ(chip.get16(0x03), defIchg / 10);
+
+    SECTION("cold adapter: below the chip's cutoff -> slow charge, TS ignored, watchdog on");
+    logLines.clear();
+    setBoardTemp(chip, -3);
+    poll(); // reading of the conversion started last poll
+    poll();
+    CHECK(bq25798Level.isColdCharging());
+    CHECK_EQ(chip.regs[0x18] & 0x01, 1);
+    CHECK_EQ(chip.regs[0x10] & 0x07, 7);
+    CHECK_EQ(chip.get16(0x03), BQ25798_COLD_CHARGE_MA / 10);
+    CHECK_EQ(chip.get16(0x01), BQ25798_COLD_CHARGE_MV / 10);
+    CHECK(logged("cold charging on (board -3C)"));
+
+    SECTION("cold adapter: the watchdog is fed on every poll");
+    chip.writes.clear();
+    poll();
+    bool fed = false;
+    for (auto &w : chip.writes)
+        fed |= w.first == 0x10 && (w.second & 0x08);
+    CHECK(fed);
+    CHECK(bq25798Level.isColdCharging());
+
+    SECTION("cold adapter: status and temp replies");
+    CHECK(bq25798HandleCommand("bq status", reply, sizeof(reply)));
+    CHECK(has(reply, "board -3C cold charging"));
+    CHECK(strlen(reply) < 200);
+    CHECK(bq25798HandleCommand("bq temp", reply, sizeof(reply)));
+    CHECK(has(reply, "board -3C"));
+    CHECK(has(reply, "cold charging"));
+    CHECK(has(reply, "cold on min -10C 100mA 4000mV/cell"));
+    CHECK(has(reply, "cool<10C 20% warm>45C 100% -400mV"));
+    CHECK(strlen(reply) < 200);
+
+    SECTION("cold adapter: charger watchdog runs out (missed polls) -> config re-applied");
+    chip.watchdogExpires();
+    CHECK_EQ(chip.regs[0x18] & 0x01, 0); // the chip itself is safe again
+    CHECK_EQ(chip.get16(0x03), 100);
+    logLines.clear();
+    poll();
+    CHECK(logged("charger watchdog ran out"));
+    CHECK(bq25798Level.isColdCharging()); // still cold: cold charging resumes
+    CHECK_EQ(chip.regs[0x18] & 0x01, 1);
+    CHECK_EQ(chip.get16(0x03), BQ25798_COLD_CHARGE_MA / 10);
+    CHECK_EQ(chip.regs[0x10] & 0x07, 7);
+
+    SECTION("cold adapter: commands change the cold values at once");
+    CHECK(bq25798HandleCommand("bq coldma 200", reply, sizeof(reply)));
+    CHECK(has(reply, "ok: coldma 200mA"));
+    CHECK_EQ(chip.get16(0x03), 20);
+    CHECK(bq25798HandleCommand("bq coldmv 3900", reply, sizeof(reply)));
+    CHECK_EQ(chip.get16(0x01), 390);
+    CHECK(bq25798HandleCommand("bq vreg 3800", reply, sizeof(reply))); // normal vreg lower than cold:
+    CHECK_EQ(chip.get16(0x01), 380);                                    // cold never charges higher
+    CHECK(bq25798HandleCommand("bq vreg default", reply, sizeof(reply)));
+    CHECK_EQ(chip.get16(0x01), 390);
+    CHECK(bq25798HandleCommand("bq coldmv 4500", reply, sizeof(reply)));
+    CHECK(has(reply, "error"));
+    CHECK_EQ(chip.get16(0x01), 390);
+    CHECK(bq25798Level.isColdCharging());
+
+    SECTION("cold adapter: bq cold off stops it at once (TS back on first)");
+    chip.writes.clear();
+    CHECK(bq25798HandleCommand("bq cold off", reply, sizeof(reply)));
+    CHECK(has(reply, "ok: cold off, saved"));
+    CHECK(!bq25798Level.isColdCharging());
+    CHECK_EQ(chip.regs[0x18] & 0x01, 0);
+    CHECK_EQ(chip.regs[0x10] & 0x07, 0);
+    CHECK_EQ(chip.get16(0x03), defIchg / 10);
+    CHECK_EQ(chip.get16(0x01), 420); // PROG default back (REG_RST)
+    {
+        int safeAt = -1, ichgAt = -1;
+        for (size_t i = 0; i < chip.writes.size(); i++) {
+            const auto &w = chip.writes[i];
+            if (safeAt < 0 && ((w.first == 0x09 && (w.second & 0x40)) || (w.first == 0x18 && !(w.second & 0x01))))
+                safeAt = (int)i;
+            if (w.first == 0x04 && w.second == (uint8_t)((defIchg / 10) & 0xFF) && ichgAt < 0)
+                ichgAt = (int)i; // the normal charge current goes back in
+        }
+        CHECK(safeAt >= 0 && (BQ25798_CHARGE_CURRENT_MA == 0 || ichgAt > safeAt)); // 0: REG_RST restores PROG
+    }
+    poll();
+    poll();
+    CHECK(!bq25798Level.isColdCharging()); // stays off while disabled
+    CHECK(bq25798HandleCommand("bq cold on", reply, sizeof(reply)));
+    CHECK(bq25798Level.isColdCharging());
+
+    SECTION("cold adapter: warming up ends it only above +5 C");
+    setBoardTemp(chip, 4.5f);
+    poll();
+    poll();
+    CHECK(bq25798Level.isColdCharging());
+    logLines.clear();
+    setBoardTemp(chip, 6);
+    poll();
+    poll();
+    CHECK(!bq25798Level.isColdCharging());
+    CHECK(logged("cold charging off (warm enough)"));
+    CHECK_EQ(chip.regs[0x18] & 0x01, 0);
+    CHECK_EQ(chip.regs[0x10] & 0x07, 0);
+    CHECK_EQ(chip.get16(0x03), defIchg / 10);
+
+    SECTION("cold adapter: too cold (below coldmin) -> off, back on only 1 C above it");
+    setBoardTemp(chip, -5);
+    poll();
+    poll();
+    CHECK(bq25798Level.isColdCharging());
+    setBoardTemp(chip, -10.6f);
+    poll();
+    poll();
+    CHECK(!bq25798Level.isColdCharging());
+    CHECK_EQ(chip.regs[0x18] & 0x01, 0);
+    setBoardTemp(chip, -9.6f);
+    poll();
+    poll();
+    CHECK(!bq25798Level.isColdCharging());
+    setBoardTemp(chip, -8.5f);
+    poll();
+    poll();
+    CHECK(bq25798Level.isColdCharging());
+    CHECK(bq25798HandleCommand("bq coldmin -5", reply, sizeof(reply)));
+    CHECK(!bq25798Level.isColdCharging()); // -8.5 C is now below the limit
+
+    SECTION("cold adapter: invalid TS reading -> off (fail safe)");
+    CHECK(bq25798HandleCommand("bq coldmin default", reply, sizeof(reply)));
+    CHECK(bq25798Level.isColdCharging());
+    chip.set16(0x3F, 0); // TS not measured
+    poll();
+    poll();
+    CHECK(!bq25798Level.isColdCharging());
+    CHECK_EQ(chip.regs[0x18] & 0x01, 0);
+    CHECK(bq25798HandleCommand("bq temp", reply, sizeof(reply)));
+    CHECK(has(reply, "temperature unknown"));
+    chip.set16(0x3F, (uint16_t)lroundf(85.5f / 0.0976563f)); // open NTC
+    poll();
+    poll();
+    CHECK(!bq25798Level.isColdCharging());
+
+    SECTION("cold adapter: no panel -> no cold mode");
+    setBoardTemp(chip, -3);
+    chip.regs[0x1B] = 0x00;
+    poll();
+    poll();
+    CHECK(!bq25798Level.isColdCharging());
+    chip.regs[0x1B] = 0x09;
+    poll();
+    CHECK(bq25798Level.isColdCharging());
+
+    SECTION("cold adapter: our own poll thread feeds the watchdog even if Meshtastic stops reading");
+    {
+        concurrency::OSThread *poller = nullptr;
+        for (auto *th : concurrency::OSThread::all())
+            if (!strcmp(th->name, "BQ25798"))
+                poller = th;
+        CHECK(poller != nullptr);
+        CHECK_EQ(concurrency::OSThread::all().size(), 1); // only one, however often init runs
+        if (poller) {
+            chip.writes.clear();
+            fakeMillis += BQ25798_OWN_POLL_INTERVAL_MS;
+            CHECK_EQ(poller->runOnceForTest(), BQ25798_OWN_POLL_INTERVAL_MS);
+            bool fedByThread = false;
+            for (auto &w : chip.writes)
+                fedByThread |= w.first == 0x10 && (w.second & 0x08);
+            CHECK(fedByThread);
+        }
+    }
+
+    SECTION("cold adapter: low-battery sleep checks keep cold charging and the watchdog fed");
+    chip.writes.clear();
+    setAdc(chip, 3300, 90, 17000, 30);
+    setBoardTemp(chip, -3);
+    CHECK(!bq25798Level.sunCheck());
+    CHECK(bq25798Level.isColdCharging());
+    fed = false;
+    for (auto &w : chip.writes)
+        fed |= w.first == 0x10 && (w.second & 0x08);
+    CHECK(fed);
+
+    SECTION("cold adapter: shutting down hands control back to the chip");
+    notifyDeepSleep.notifyObservers(nullptr);
+    CHECK(!bq25798Level.isColdCharging());
+    CHECK_EQ(chip.regs[0x18] & 0x01, 0);
+    CHECK_EQ(chip.regs[0x10] & 0x07, 0);
+
+    SECTION("cold adapter: JEITA commands reach the chip and survive a chip reset");
+    setBoardTemp(chip, 20);
+    poll();
+    poll();
+    CHECK(bq25798HandleCommand("bq tscool 5", reply, sizeof(reply)));
+    CHECK(bq25798HandleCommand("bq tswarm 50", reply, sizeof(reply)));
+    CHECK(bq25798HandleCommand("bq jeitac 40", reply, sizeof(reply)));
+    CHECK(bq25798HandleCommand("bq jeitah 20", reply, sizeof(reply)));
+    CHECK(bq25798HandleCommand("bq jeitav 200", reply, sizeof(reply)));
+    CHECK(has(reply, "ok: vreg -200mV when warm, saved"));
+    CHECK_EQ(chip.regs[0x17], (5 << 5) | (1 << 3) | (2 << 1));
+    CHECK_EQ(chip.regs[0x18] & 0xF0, (0 << 6) | (2 << 4));
+    chip.powerOnReset();
+    setAdc(chip, 3700, 300, 18000, 100);
+    setBoardTemp(chip, 20);
+    chip.regs[0x1B] = 0x09;
+    chip.regs[0x1D] = 0x01;
+    poll();
+    CHECK_EQ(chip.regs[0x17], (5 << 5) | (1 << 3) | (2 << 1));
+    CHECK_EQ(chip.regs[0x18] & 0xF0, 0x20);
+    CHECK(bq25798HandleCommand("bq temp", reply, sizeof(reply)));
+    CHECK(has(reply, "cool<5C* 40%* warm>50C* 20%* -200mV*"));
+    chip.regs[0x1F] = 0x02; // the chip reports "warm"
+    CHECK(bq25798HandleCommand("bq status", reply, sizeof(reply)));
+    CHECK(has(reply, "warm, 20% current, vreg -200mV"));
+    chip.regs[0x1F] = 0;
+
+    SECTION("cold adapter: cold and JEITA settings come back after a reboot");
+    {
+        CHECK(bq25798HandleCommand("bq coldma 150", reply, sizeof(reply)));
+        chip.powerOnReset();
+        setAdc(chip, 3700, 300, 18000, 100);
+        setBoardTemp(chip, -4);
+        chip.regs[0x1B] = 0x09;
+        chip.regs[0x1D] = 0x01;
+        auto *rebooted = new BQ25798BatteryLevel(); // leaked on purpose: the test Observable keeps a pointer
+        CHECK(rebooted->init());
+        CHECK(rebooted->isColdCharging()); // first reading at init already decides
+        CHECK_EQ(chip.get16(0x03), 15);
+        CHECK_EQ(chip.regs[0x17], (5 << 5) | (1 << 3) | (2 << 1));
+        CHECK(rebooted->handleCommand("bq temp", reply, sizeof(reply)));
+        CHECK(has(reply, "150mA*"));
+    }
+    CHECK(bq25798HandleCommand("bq reset", reply, sizeof(reply)));
+    CHECK_EQ(chip.regs[0x17], 0x7A);
+#else
+    (void)defIchg;
+    (void)logged;
+    SECTION("cold adapter: built without cold charging -> never active");
+    setBoardTemp(chip, -3);
+    poll();
+    poll();
+    CHECK(!bq25798Level.isColdCharging());
+    CHECK_EQ(chip.regs[0x18] & 0x01, 0);
+    CHECK(bq25798HandleCommand("bq cold on", reply, sizeof(reply)));
+    CHECK(bq25798Level.isColdCharging()); // can still be switched on remotely
+    CHECK(bq25798HandleCommand("bq reset", reply, sizeof(reply)));
+    CHECK(!bq25798Level.isColdCharging());
+#endif
+}
+
 int main()
 {
     printf("BQ25798 driver tests\n");
@@ -942,6 +1594,8 @@ int main()
     testMeshtasticAdapter();
     testSettingsParser();
     testRemoteCommands();
+    testColdLogic();
+    testColdCharging();
     printf("\n%d checks, %d failures\n", checks, failures);
     if (failures)
         printf("BQ25798 tests FAILED\n");

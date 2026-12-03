@@ -30,10 +30,21 @@
  *                                     (default 1, nRF52 only)
  *   BQ25798_RESUME_MV                 battery voltage that counts as recovered (default 3600)
  *   BQ25798_SUN_CHECK_INTERVAL_MS     how often to check while waiting (default 600000 = 10 min)
+ *   BQ25798_COLD_CHECK_INTERVAL_MS    the same while cold charging (default 120000 = 2 min; it must
+ *                                     stay well below the charger's 160 s watchdog)
+ *   BQ25798_COLD_CHARGE, BQ25798_COLD_MIN_C, BQ25798_COLD_CHARGE_MA, BQ25798_COLD_CHARGE_MV
+ *                                     slow charging below 0 C, see BQ25798Settings.h / BQ25798Cold.h
  *   BQ25798_POLL_INTERVAL_MS          how often the chip is read (default 5000)
  *   BQ25798_LOG_INTERVAL_MS           how often a status line is logged (default 60000)
  *
- * Charge voltage/current, input current, minimum system voltage and MPPT can also be changed
+ * Cold charging: below the chip's own 0 C cutoff (and above BQ25798_COLD_MIN_C, -10 C by default)
+ * the firmware charges with a small current to a lower voltage while it tells the chip to ignore
+ * TS. While it does, the chip's I2C watchdog runs (160 s) and is fed on every poll (a small thread
+ * of our own polls at least every 30 s, whatever Meshtastic does); if the firmware hangs, the chip
+ * falls back to its defaults, which include "no charging below 0 C". See BQ25798Cold.h.
+ *
+ * Charge voltage/current, input current, minimum system voltage, MPPT, cold charging and the
+ * chip's JEITA temperature behaviour can also be changed
  * at runtime by "bq ..." text commands (modules/BQ25798Module.cpp, BQ25798Settings.h). Changed
  * values are saved to flash and take precedence over the build flags above.
  */
@@ -55,7 +66,9 @@
 #if defined(HAS_BQ25798) && HAS_BQ25798 && !defined(HAS_PMU)
 
 #include "Observer.h"
+#include "concurrency/OSThread.h"
 #include "power/BQ25798.h"
+#include "power/BQ25798Cold.h"
 #include "power/BQ25798Settings.h"
 #include "power/BQ25798Storage.h"
 #include "sleep.h"
@@ -103,6 +116,14 @@
 #ifndef BQ25798_SUN_CHECK_INTERVAL_MS
 #define BQ25798_SUN_CHECK_INTERVAL_MS 600000
 #endif
+#ifndef BQ25798_COLD_CHECK_INTERVAL_MS
+#define BQ25798_COLD_CHECK_INTERVAL_MS 120000
+#endif
+static_assert(BQ25798_COLD_CHECK_INTERVAL_MS <= 140000, "cold checks must come well within the 160 s charger watchdog");
+#ifndef BQ25798_OWN_POLL_INTERVAL_MS
+#define BQ25798_OWN_POLL_INTERVAL_MS 30000
+#endif
+static_assert(BQ25798_OWN_POLL_INTERVAL_MS <= 60000, "the own poll must feed the 160 s charger watchdog in time");
 #ifndef BQ25798_POLL_INTERVAL_MS
 #define BQ25798_POLL_INTERVAL_MS 5000
 #endif
@@ -215,6 +236,16 @@ class BQ25798BatteryLevel : public HasBatteryLevel
 
     bool isPresent() const { return present; }
 
+    /// Our own regular poll (BQ25798Poller): Meshtastic only reads the battery now and then, but
+    /// cold charging needs the charger's watchdog fed well within 160 s, and must start and stop
+    /// on time. Returns the delay until the next call.
+    int32_t periodicPoll()
+    {
+        refresh(); // throttled: no extra I2C traffic if Meshtastic polled a moment ago
+        return BQ25798_OWN_POLL_INTERVAL_MS;
+    }
+    bool isColdCharging() const { return coldActive; }
+
     /// Run one "bq ..." text command (see BQ25798Settings.h). False if it isn't one, or there is
     /// no charger. Changes are applied immediately and saved to flash.
     bool handleCommand(const char *text, char *reply, size_t len)
@@ -232,6 +263,24 @@ class BQ25798BatteryLevel : public HasBatteryLevel
             snprintf(reply, len, "%s", bq25798::kHelpText);
             return true;
 
+        case bq25798::Action::HelpTemp:
+            snprintf(reply, len, "%s", bq25798::kHelpTempText);
+            return true;
+
+        case bq25798::Action::Temp: {
+            refresh(true);
+            char band[48];
+            formatBand(band, sizeof(band));
+            char tempLine[96];
+            formatTempSettings(tempLine, sizeof(tempLine));
+            if (tempValid)
+                snprintf(reply, len, "board %dC (TS %d.%d%%) | %s\n%s", roundC(boardTempC), (int)meas.tsPercent,
+                         (int)(meas.tsPercent * 10) % 10, band, tempLine);
+            else
+                snprintf(reply, len, "board temperature unknown (TS %d%%) | %s\n%s", (int)meas.tsPercent, band, tempLine);
+            return true;
+        }
+
         case bq25798::Action::Error:
             snprintf(reply, len, "error: %s", cmd.message);
             return true;
@@ -243,17 +292,13 @@ class BQ25798BatteryLevel : public HasBatteryLevel
         case bq25798::Action::Status: {
             refresh(true);
             formatConfigLine(cfgLine, sizeof(cfgLine));
-            char tsNote[24] = "";
-            if (status.tsFlags & 0x08)
-                snprintf(tsNote, sizeof(tsNote), " | too cold");
-            else if (status.tsFlags & 0x01)
-                snprintf(tsNote, sizeof(tsNote), " | too hot");
-            else if (status.tsFlags & 0x04)
-                snprintf(tsNote, sizeof(tsNote), " | cool");
-            else if (status.tsFlags & 0x02)
-                snprintf(tsNote, sizeof(tsNote), " | warm");
-            snprintf(reply, len, "bat %umV %+dmA | in %umV %dmA | %s | die %dC%s%s\n%s", meas.vbatMv, meas.ibatMa,
-                     meas.vbusMv, meas.ibusMa, bq25798::chargeStateName(status.chargeState), (int)meas.dieTempC, tsNote,
+            char band[48];
+            formatBand(band, sizeof(band));
+            char temp[12] = "?";
+            if (tempValid)
+                snprintf(temp, sizeof(temp), "%dC", roundC(boardTempC));
+            snprintf(reply, len, "bat %umV %+dmA | in %umV %dmA | %s | die %dC | board %s %s%s\n%s", meas.vbatMv, meas.ibatMa,
+                     meas.vbusMv, meas.ibusMa, bq25798::chargeStateName(status.chargeState), (int)meas.dieTempC, temp, band,
                      (status.fault0 || status.fault1) ? " | FAULT" : "", cfgLine);
             return true;
         }
@@ -274,6 +319,7 @@ class BQ25798BatteryLevel : public HasBatteryLevel
                 snprintf(reply, len, "ok: %s, %s\n%s", cmd.message, saved ? "saved" : "NOT saved (flash write failed)",
                          cfgLine);
             LOG_INFO("BQ25798: settings changed by command: %s", cfgLine);
+            updateColdMode(haveReading); // e.g. "cold off" while cold charging
             return true;
         }
         }
@@ -286,7 +332,7 @@ class BQ25798BatteryLevel : public HasBatteryLevel
     bool sunCheck()
     {
         bool reset = false;
-        if (!charger.wasReset(reset) || !charger.readStatus(status))
+        if (!charger.wasReset(expectedWatchdog(), reset) || !charger.readStatus(status))
             return false;
         if (reset)
             applyConfig();
@@ -296,7 +342,11 @@ class BQ25798BatteryLevel : public HasBatteryLevel
         }
         charger.startAdcConversion();
         delay(150);
-        if (!charger.readMeasurements(meas) || meas.vbatMv == 0)
+        const bool measured = charger.readMeasurements(meas);
+        updateColdMode(measured);
+        if (coldActive)
+            charger.feedWatchdog();
+        if (!measured || meas.vbatMv == 0)
             return false;
         if (meas.vbatMv < BQ25798_RESUME_MV) {
             recoveredChecks = 0;
@@ -328,7 +378,8 @@ class BQ25798BatteryLevel : public HasBatteryLevel
                     if (NRF_WDT->RREN & (1UL << ch))
                         NRF_WDT->RR[ch] = WDT_RR_RR_Reload;
             sd_power_mode_set(NRF_POWER_MODE_LOWPWR);
-            delay(BQ25798_SUN_CHECK_INTERVAL_MS);
+            // While cold charging the charger's watchdog must be fed: check more often
+            delay(coldActive ? BQ25798_COLD_CHECK_INTERVAL_MS : BQ25798_SUN_CHECK_INTERVAL_MS);
         }
     }
 #endif
@@ -408,6 +459,9 @@ class BQ25798BatteryLevel : public HasBatteryLevel
     bool mpptAnnounced = false; // logged "MPPT re-enabled" since the panel came back
     uint8_t recoveredChecks = 0;
     uint8_t cells = 1;
+    bool coldActive = false; // cold charging (BQ25798Cold.h): TS ignored, low current, watchdog on
+    bool tempValid = false;  // boardTempC is from a valid TS reading
+    float boardTempC = 0;
 
     /// Build-flag defaults, the values changed by command (saved in flash), and the result
     static bq25798::Settings buildDefaults()
@@ -418,6 +472,7 @@ class BQ25798BatteryLevel : public HasBatteryLevel
         s.inputCurrentMa = BQ25798_INPUT_CURRENT_MA;
         s.minSystemMv = BQ25798_MIN_SYS_MV;
         s.mppt = BQ25798_ENABLE_MPPT;
+        // cold charging defaults come from the Settings member initialisers (build flags)
         return s;
     }
     const bq25798::Settings defaults = buildDefaults();
@@ -438,6 +493,18 @@ class BQ25798BatteryLevel : public HasBatteryLevel
         cfg.minSystemMv = active.minSystemMv;
         cfg.enableMppt = active.mppt;
         cfg.ignoreTs = BQ25798_IGNORE_TS;
+        cfg.watchdog = bq25798::kWatchdogOff;
+        cfg.tsCool = active.tsCool;
+        cfg.tsWarm = active.tsWarm;
+        cfg.jeitaIsetC = active.jeitaIsetC;
+        cfg.jeitaIsetH = active.jeitaIsetH;
+        cfg.jeitaVset = active.jeitaVset;
+        if (coldActive) {
+            cfg.chargeVoltageMv = (uint16_t)coldVoltageMv();
+            cfg.chargeCurrentMa = active.coldChargeMa;
+            cfg.ignoreTs = true;
+            cfg.watchdog = bq25798::kWatchdog160s;
+        }
         if (!charger.configure(cfg)) {
             LOG_ERROR("BQ25798 configuration failed (bus error or unsafe charge voltage)");
             return false;
@@ -458,7 +525,7 @@ class BQ25798BatteryLevel : public HasBatteryLevel
             bq25798StorageRemove();
             return;
         }
-        LOG_INFO("BQ25798: using settings saved by command (mask 0x%02x)", overrides.mask);
+        LOG_INFO("BQ25798: using settings saved by command (mask 0x%04x)", overrides.mask);
     }
 
     bool saveOverrides()
@@ -498,6 +565,105 @@ class BQ25798BatteryLevel : public HasBatteryLevel
         return nullptr;
     }
 
+    uint8_t expectedWatchdog() const { return coldActive ? bq25798::kWatchdog160s : bq25798::kWatchdogOff; }
+
+    /// Normal charge voltage (0 = PROG default, 4.2 V per cell) and the lower one used while cold
+    uint32_t normalVoltageMv() const { return active.chargeVoltageMv ? active.chargeVoltageMv : 4200u * cells; }
+    uint32_t coldVoltageMv() const
+    {
+        const uint32_t cold = (uint32_t)active.coldChargeMvPerCell * cells;
+        return cold < normalVoltageMv() ? cold : normalVoltageMv();
+    }
+
+    static int roundC(float c) { return (int)(c < 0 ? c - 0.5f : c + 0.5f); }
+
+    /// Decide cold charging from the latest readings and switch if needed. `measured` = meas is
+    /// from this poll; without a fresh TS reading cold charging stops (fail safe).
+    void updateColdMode(bool measured)
+    {
+        tempValid = measured && bq25798::tsPercentToCelsius(meas.tsPercent, boardTempC);
+        bq25798::ColdInputs in;
+        in.enabled = active.coldCharge;
+        in.inputPresent = status.vbusPresent;
+        in.tempValid = tempValid;
+        in.tempC = boardTempC;
+        in.coldMinC = active.coldMinC;
+        const bool want = bq25798::nextColdActive(coldActive, in);
+        if (want == coldActive)
+            return;
+        const char *why = !in.enabled ? "disabled" : !in.inputPresent ? "no input power" : !tempValid ? "temperature unknown"
+                                                                       : boardTempC < 0          ? "below coldmin"
+                                                                                                 : "warm enough";
+        setColdMode(want, why);
+    }
+
+    void setColdMode(bool on, const char *why)
+    {
+        coldActive = on;
+        // Leaving cold mode with a charge voltage/current at the PROG default (0 = leave alone):
+        // REG_RST brings those back, and TS protection with them, in one step.
+        const bool needReset = !on && (!active.chargeVoltageMv || !active.chargeCurrentMa);
+        if ((needReset && !charger.resetRegisters()) || !applyConfig()) {
+            LOG_ERROR("BQ25798: could not switch cold charging %s", on ? "on" : "off");
+            coldActive = false; // stop feeding the watchdog: the chip falls back to its own limits
+            charger.resetRegisters();
+            applyConfig();
+            return;
+        }
+        if (on)
+            LOG_INFO("BQ25798: cold charging on (board %dC): %umA to %umV, TS ignored, charger watchdog on",
+                     roundC(boardTempC), (unsigned)active.coldChargeMa, (unsigned)coldVoltageMv());
+        else
+            LOG_INFO("BQ25798: cold charging off (%s), normal temperature limits", why);
+    }
+
+    /// "cold charging" / "too cold, not charging" / "cool, 20% current" / "normal" ...
+    void formatBand(char *out, size_t len)
+    {
+        if (coldActive) {
+            snprintf(out, len, "cold charging %umA", (unsigned)active.coldChargeMa);
+        } else if (status.tsFlags & 0x08) {
+            snprintf(out, len, "too cold, not charging");
+        } else if (status.tsFlags & 0x01) {
+            snprintf(out, len, "too hot, not charging");
+        } else if (status.tsFlags & 0x04) {
+            const int pct = bq25798::jeitaPercent(active.jeitaIsetC);
+            if (pct)
+                snprintf(out, len, "cool, %d%% current", pct);
+            else
+                snprintf(out, len, "cool, not charging");
+        } else if (status.tsFlags & 0x02) {
+            const int pct = bq25798::jeitaPercent(active.jeitaIsetH);
+            const int drop = bq25798::jeitaVoltageDropMv(active.jeitaVset);
+            if (!pct || drop < 0)
+                snprintf(out, len, "warm, not charging");
+            else
+                snprintf(out, len, "warm, %d%% current, vreg -%dmV", pct, drop);
+        } else {
+            snprintf(out, len, "normal");
+        }
+    }
+
+    /// "cold on min -10C 100mA 4000mV/cell | cool<10C 20% warm>45C 100% -400mV"; * = changed by command
+    void formatTempSettings(char *out, size_t len)
+    {
+        const uint16_t m = overrides.mask;
+        auto star = [&](uint16_t bit) { return (m & bit) ? "*" : ""; };
+        char warmV[12];
+        const int drop = bq25798::jeitaVoltageDropMv(active.jeitaVset);
+        if (drop < 0)
+            snprintf(warmV, sizeof(warmV), "off");
+        else
+            snprintf(warmV, sizeof(warmV), "-%dmV", drop);
+        snprintf(out, len, "cold %s%s min %dC%s %umA%s %umV/cell%s | cool<%dC%s %d%%%s warm>%dC%s %d%%%s %s%s",
+                 active.coldCharge ? "on" : "off", star(bq25798::field::kColdCharge), (int)active.coldMinC,
+                 star(bq25798::field::kColdMin), (unsigned)active.coldChargeMa, star(bq25798::field::kColdCurrent),
+                 (unsigned)active.coldChargeMvPerCell, star(bq25798::field::kColdVoltage), bq25798::tsCoolC(active.tsCool),
+                 star(bq25798::field::kTsCool), bq25798::jeitaPercent(active.jeitaIsetC), star(bq25798::field::kJeitaCool),
+                 bq25798::tsWarmC(active.tsWarm), star(bq25798::field::kTsWarm), bq25798::jeitaPercent(active.jeitaIsetH),
+                 star(bq25798::field::kJeitaWarmCurrent), warmV, star(bq25798::field::kJeitaWarmVoltage));
+    }
+
     /// "ichg 1500mA* vreg 4200mV ..." from the chip's registers; * = changed by command
     void formatConfigLine(char *out, size_t len)
     {
@@ -506,8 +672,8 @@ class BQ25798BatteryLevel : public HasBatteryLevel
             snprintf(out, len, "settings: charger not responding");
             return;
         }
-        const uint8_t m = overrides.mask;
-        auto star = [&](uint8_t bit) { return (m & bit) ? "*" : ""; };
+        const uint16_t m = overrides.mask;
+        auto star = [&](uint16_t bit) { return (m & bit) ? "*" : ""; };
         snprintf(out, len, "ichg %umA%s vreg %umV%s iin %umA%s vsysmin %umV%s mppt %s%s%s", c.chargeCurrentMa,
                  star(bq25798::field::kChargeCurrent), c.chargeVoltageMv, star(bq25798::field::kChargeVoltage),
                  c.inputCurrentMa, star(bq25798::field::kInputCurrent), c.minSystemMv, star(bq25798::field::kMinSystem),
@@ -524,7 +690,7 @@ class BQ25798BatteryLevel : public HasBatteryLevel
         lastPollMs = now;
 
         bool reset = false;
-        if (!charger.wasReset(reset) || !charger.readStatus(status)) {
+        if (!charger.wasReset(expectedWatchdog(), reset) || !charger.readStatus(status)) {
             // Keep the last good values; give up only after repeated failures
             if (++errorCount >= 5 && haveReading) {
                 LOG_WARN("BQ25798 stopped responding");
@@ -535,7 +701,10 @@ class BQ25798BatteryLevel : public HasBatteryLevel
         errorCount = 0;
 
         if (reset) {
-            LOG_WARN("BQ25798 lost its configuration (chip reset), re-applying");
+            if (status.watchdogExpired)
+                LOG_WARN("BQ25798: charger watchdog ran out (missed polls while cold charging), re-applying");
+            else
+                LOG_WARN("BQ25798 lost its configuration (chip reset), re-applying");
             applyConfig();
         }
 
@@ -550,9 +719,15 @@ class BQ25798BatteryLevel : public HasBatteryLevel
 
         // Read the result of the previous one-shot conversion, then start the next one,
         // so polling never blocks waiting for the ADC.
-        if (charger.readMeasurements(meas) && meas.vbatMv > 0)
+        const bool measured = charger.readMeasurements(meas);
+        if (measured && meas.vbatMv > 0)
             haveReading = true;
         charger.startAdcConversion();
+
+        // Cold charging on/off, and keep the charger's watchdog fed while it is on
+        updateColdMode(measured);
+        if (coldActive)
+            charger.feedWatchdog();
 
         if (!lastLogMs || (now - lastLogMs) >= BQ25798_LOG_INTERVAL_MS) {
             lastLogMs = now;
@@ -561,8 +736,10 @@ class BQ25798BatteryLevel : public HasBatteryLevel
                      bq25798::chargeStateName(status.chargeState), (int)meas.dieTempC,
                      (status.fault0 || status.fault1) ? " FAULT" : "");
             if (status.tsFlags)
-                LOG_WARN("BQ25798: battery temperature outside the normal range (TS flags 0x%x), charging limited",
-                         status.tsFlags);
+                LOG_WARN("BQ25798: battery temperature outside the normal range (TS flags 0x%x, board %dC), charging limited",
+                         status.tsFlags, tempValid ? roundC(boardTempC) : -99);
+            if (coldActive)
+                LOG_INFO("BQ25798: cold charging, board %dC", roundC(boardTempC));
             if (status.fault0 || status.fault1)
                 LOG_WARN("BQ25798: fault registers 0x%02x 0x%02x", status.fault0, status.fault1);
         }
@@ -570,6 +747,9 @@ class BQ25798BatteryLevel : public HasBatteryLevel
 
     int onDeepSleep(void *)
     {
+        // Nothing will feed the charger's watchdog any more: hand temperature control back now
+        if (present && coldActive)
+            setColdMode(false, "shutting down");
 #if BQ25798_SHIP_MODE_ON_LOW_BATTERY
         // Only for a low-battery shutdown, not when the user turns the node off: cut power
         // completely; the charger restores it (and the XIAO cold-boots) once the panel
@@ -598,12 +778,25 @@ void variant_shutdown()
 }
 #endif
 
+/// Polls the charger at least every BQ25798_OWN_POLL_INTERVAL_MS (see periodicPoll())
+class BQ25798Poller : public concurrency::OSThread
+{
+  public:
+    BQ25798Poller() : OSThread("BQ25798") {}
+
+  protected:
+    int32_t runOnce() override { return bq25798Level.periodicPoll(); }
+};
+
 /// Called from Power::setup(); claims the battery-level role if the charger is present.
 static bool bq25798Init()
 {
     if (!bq25798Level.init())
         return false;
     batteryLevel = &bq25798Level;
+    static BQ25798Poller *poller = nullptr;
+    if (!poller)
+        poller = new BQ25798Poller();
     return true;
 }
 
