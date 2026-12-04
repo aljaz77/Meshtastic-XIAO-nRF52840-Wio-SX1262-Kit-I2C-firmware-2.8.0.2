@@ -1,13 +1,13 @@
 # Meshtastic for XIAO nRF52840 + Wio-SX1262: I2C edition
 
-[![Build & self-test](https://github.com/aljaz77/Meshtastic-XIAO-nRF52840-Wio-SX1262-Kit-I2C-firmware-2.8.0.2/actions/workflows/build.yml/badge.svg)](https://github.com/aljaz77/Meshtastic-XIAO-nRF52840-Wio-SX1262-Kit-I2C-firmware-2.8.0.2/actions/workflows/build.yml)
-[![Latest release](https://img.shields.io/github/v/release/aljaz77/Meshtastic-XIAO-nRF52840-Wio-SX1262-Kit-I2C-firmware-2.8.0.2?filter=v*&include_prereleases&sort=date&display_name=tag&label=firmware)](https://github.com/aljaz77/Meshtastic-XIAO-nRF52840-Wio-SX1262-Kit-I2C-firmware-2.8.0.2/releases)
+[![Build & self-test](https://github.com/aljaz77/XIAO-Meshtastic-I2C-Solar/actions/workflows/build.yml/badge.svg)](https://github.com/aljaz77/XIAO-Meshtastic-I2C-Solar/actions/workflows/build.yml)
+[![Latest release](https://img.shields.io/github/v/release/aljaz77/XIAO-Meshtastic-I2C-Solar?filter=v*&include_prereleases&sort=date&display_name=tag&label=firmware)](https://github.com/aljaz77/XIAO-Meshtastic-I2C-Solar/releases)
 
 > [!NOTE]
 > **Using the BQ25798 solar carrier PCB?** Use the **solar builds** instead: releases titled
 > **"Solar carrier (newest)"**, tags `solar-v…`, files named `solar-firmware-…`
-> ([list of solar builds](https://github.com/aljaz77/Meshtastic-XIAO-nRF52840-Wio-SX1262-Kit-I2C-firmware-2.8.0.2/releases?q=solar-v&expanded=true),
-> [branch `solar-carrier`](https://github.com/aljaz77/Meshtastic-XIAO-nRF52840-Wio-SX1262-Kit-I2C-firmware-2.8.0.2/tree/solar-carrier)). The plain `v…` releases described here have
+> ([list of solar builds](https://github.com/aljaz77/XIAO-Meshtastic-I2C-Solar/releases?q=solar-v&expanded=true),
+> [branch `solar-carrier`](https://github.com/aljaz77/XIAO-Meshtastic-I2C-Solar/tree/solar-carrier)). The plain `v…` releases described here have
 > no solar charger driver.
 
 Ready-to-flash [Meshtastic](https://meshtastic.org) firmware for the
