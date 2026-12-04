@@ -235,8 +235,10 @@ jobs:
         working-directory: firmware
         env:
           # Optional repository variable, e.g. "-DBQ25798_CHARGE_VOLTAGE_MV=3600" (see README)
-          PLATFORMIO_BUILD_FLAGS: ${{ vars.EXTRA_BUILD_FLAGS }}
-        run: bash bin/build-nrf52.sh "$PIO_ENV"
+          EXTRA_FLAGS: ${{ vars.EXTRA_BUILD_FLAGS }}
+        run: |
+          export PLATFORMIO_BUILD_FLAGS="$EXTRA_FLAGS"
+          bash bin/build-nrf52.sh "$PIO_ENV"
 
       - name: Determine version
         id: version
@@ -426,6 +428,9 @@ jobs:
           - On a low-battery shutdown the node sleeps, checks the charger every 10 minutes and
             reboots by itself once the battery reaches 3.6 V. No reset button needed after a flat night.
           - Ship mode is off (the carrier has no external ship FET, so it couldn't cut power).
+          - **Cold charging (on by default):** between -10 °C and about +2 °C board temperature,
+            where the charger would normally stop, it charges slowly (100 mA total, up to 4.0 V per
+            cell). Turn it off with the DM \`bq cold off\`. **Not yet tested on real hardware.**
 
           The plain I2C builds without these changes are the releases without the \`solar-\` prefix.
 

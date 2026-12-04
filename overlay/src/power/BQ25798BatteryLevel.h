@@ -649,7 +649,7 @@ class BQ25798BatteryLevel : public HasBatteryLevel
     {
         const uint16_t m = overrides.mask;
         auto star = [&](uint16_t bit) { return (m & bit) ? "*" : ""; };
-        char warmV[12];
+        char warmV[16]; // "-%dmV" for any int: up to 15 bytes with the terminator (GCC 13+ -Wformat-truncation)
         const int drop = bq25798::jeitaVoltageDropMv(active.jeitaVset);
         if (drop < 0)
             snprintf(warmV, sizeof(warmV), "off");

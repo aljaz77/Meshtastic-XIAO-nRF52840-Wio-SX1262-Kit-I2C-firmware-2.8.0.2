@@ -5,23 +5,20 @@
 > and publishes its own releases, tagged `solar-v<Meshtastic version>-<build>`, for example
 > `solar-v2.8.3.65961e2-0dbe813`. Compared with `main`:
 > MPPT is switched back on every morning, a low-battery shutdown sleeps and reboots by itself
-> once the battery recovers ("wait for sun"), and ship mode is off because the carrier has no
-> external ship FET. The 6-hourly check that triggers these builds lives on `main` in
+> once the battery recovers ("wait for sun"), ship mode is off because the carrier has no
+> external ship FET, the cells are charged slowly below 0 °C ([cold charging](#what-the-firmware-does-with-it)). The 6-hourly check that triggers these builds lives on `main` in
 > `.github/workflows/solar-carrier-schedule.yml`; `main`'s own I2C releases are unchanged.
->
-> **The PCB itself** (KiCad project, Gerbers/BOM/CPL for JLCPCB, assembly and first power-up
-> guide) is in [`hardware/`](hardware/).
 
 > [!TIP]
-> **Getting the newest solar firmware:** open the [solar builds](https://github.com/aljaz77/Meshtastic-XIAO-nRF52840-Wio-SX1262-Kit-I2C-firmware-2.8.0.2/releases?q=solar-v&expanded=true) and take the
+> **Getting the newest solar firmware:** open the [solar builds](https://github.com/aljaz77/XIAO-Meshtastic-I2C-Solar/releases?q=solar-v&expanded=true) and take the
 > release titled **"Solar carrier (newest)"**. Its file is
 > `solar-firmware-seeed_xiao_nrf52840_kit_i2c-<version>-<build>.uf2`. Older solar releases are
 > titled **"Superseded: …"**, and the plain `v…` releases (files without `solar-` in the name) are
 > for boards *without* the solar carrier. To see which build a node runs, send it the direct
 > message `bq version` (see [Which build is on my node?](#which-build-is-on-my-node)).
 
-[![Build & self-test](https://github.com/aljaz77/Meshtastic-XIAO-nRF52840-Wio-SX1262-Kit-I2C-firmware-2.8.0.2/actions/workflows/build.yml/badge.svg)](https://github.com/aljaz77/Meshtastic-XIAO-nRF52840-Wio-SX1262-Kit-I2C-firmware-2.8.0.2/actions/workflows/build.yml)
-[![Newest solar build](https://img.shields.io/github/v/release/aljaz77/Meshtastic-XIAO-nRF52840-Wio-SX1262-Kit-I2C-firmware-2.8.0.2?filter=solar-*&include_prereleases&sort=date&display_name=tag&label=newest%20solar%20build)](https://github.com/aljaz77/Meshtastic-XIAO-nRF52840-Wio-SX1262-Kit-I2C-firmware-2.8.0.2/releases?q=solar-v&expanded=true)
+[![Build & self-test](https://github.com/aljaz77/XIAO-Meshtastic-I2C-Solar/actions/workflows/build.yml/badge.svg)](https://github.com/aljaz77/XIAO-Meshtastic-I2C-Solar/actions/workflows/build.yml)
+[![Newest solar build](https://img.shields.io/github/v/release/aljaz77/XIAO-Meshtastic-I2C-Solar?filter=solar-*&include_prereleases&sort=date&display_name=tag&label=newest%20solar%20build)](https://github.com/aljaz77/XIAO-Meshtastic-I2C-Solar/releases?q=solar-v&expanded=true)
 
 Ready-to-flash [Meshtastic](https://meshtastic.org) firmware for the
 **Seeed Studio XIAO nRF52840 + Wio-SX1262 kit** (SKU 102010710, or the
@@ -31,7 +28,7 @@ port, and includes a driver for a **BQ25798 solar/MPPT charger** add-on board.
 
 A GitHub Action **checks for new Meshtastic releases every 6 hours**. For each
 new release it rebuilds this firmware, self-tests it and publishes it on the
-Releases page as a [solar build](https://github.com/aljaz77/Meshtastic-XIAO-nRF52840-Wio-SX1262-Kit-I2C-firmware-2.8.0.2/releases?q=solar-v&expanded=true). Every change to this branch is published
+Releases page as a [solar build](https://github.com/aljaz77/XIAO-Meshtastic-I2C-Solar/releases?q=solar-v&expanded=true). Every change to this branch is published
 as a new solar build as well.
 
 ---
@@ -70,7 +67,7 @@ swaps them:
 
 Official Meshtastic releases don't ship a ready-made binary for this variant
 (upstream marks it `board_level = extra`), so this repo builds it for you. It
-uses upstream source plus one small addition: the
+uses upstream source plus one addition: the
 [BQ25798 solar charger driver](#solar-charger-add-on-bq25798), kept in
 [`overlay/`](overlay/).
 
@@ -366,9 +363,10 @@ and `BQ25798_REMOTE_MAX_INPUT_CURRENT_MA` change the upper limits (2000 / 1500).
    uncover it and look for `BQ25798: panel back, MPPT re-enabled`.
 
 > [!NOTE]
-> The driver is unit-tested against a simulated chip and compiled on every
-> build, but it hasn't run on a real BQ25798 yet. Steps 1–5 above are the
-> first hardware check.
+> **Hardware status (board 1, December 2026):** detection, battery readings (checked against a
+> multimeter), charging from a 12 V bench supply, power telemetry and the MPPT re-enable
+> (step 6) work. **Not yet tested on hardware:** wait for sun (step 5), a real panel outdoors
+> with all 4 cells, and cold charging (needs a freezer or cold-spray test).
 
 ---
 
@@ -376,7 +374,7 @@ and `BQ25798_REMOTE_MAX_INPUT_CURRENT_MA` change the upper limits (2000 / 1500).
 
 ### Option A: drag and drop (UF2)
 
-1. Open the [solar builds](https://github.com/aljaz77/Meshtastic-XIAO-nRF52840-Wio-SX1262-Kit-I2C-firmware-2.8.0.2/releases?q=solar-v&expanded=true), take the release titled
+1. Open the [solar builds](https://github.com/aljaz77/XIAO-Meshtastic-I2C-Solar/releases?q=solar-v&expanded=true), take the release titled
    **"Solar carrier (newest)"** and download
    `solar-firmware-seeed_xiao_nrf52840_kit_i2c-<version>-<build>.uf2`.
 2. Plug the XIAO into USB and **double-tap the reset button**. A USB drive
@@ -474,7 +472,7 @@ everything that can be checked without hardware.
 | - | ---- | ------ | --------------- |
 | 1 | **BQ25798 driver unit tests** | [`tests/test_bq25798.cpp`](tests/test_bq25798.cpp) | 660+ checks against a simulated charger: part detection (and refusing other 0x6B chips), register encoding of every setting, the over-voltage guard, big-endian/signed ADC decoding, status bits, reset detection and re-configuration, I2C glitches never reporting a 0 mV battery (which could trigger a false low-battery shutdown), and ship mode only on low-battery shutdown. Power telemetry: correct channels and units, and never overwriting another power sensor's channels. Runs the **real Meshtastic adapter code**, not a copy. |
 | 2 | **Pinout check** | [`scripts/check_pinout.py`](scripts/check_pinout.py) | Resolves the real PlatformIO build flags for the env, compiles upstream `variant.h` with them, and asserts SDA = D6, SCL = D7, GPS on NFC1/NFC2, button on D0, and all LoRa/SPI pins. Also fails if upstream renames or removes the I2C env. |
-| 3 | **UF2 image check** | [`scripts/verify_uf2.py`](scripts/verify_uf2.py) | Valid UF2 container; every block targets the nRF52840 family (`0xADA52840`); the image fits **inside the app region from upstream's linker script**, so it can't overwrite the SoftDevice, your saved config or the bootloader; the version string matches the tag; the SX1262 radio driver, the I2C scanner and the BQ25798 driver are linked in. Reports flash usage. |
+| 3 | **UF2 image check** | [`scripts/verify_uf2.py`](scripts/verify_uf2.py) | Valid UF2 container; every block targets the nRF52840 family (`0xADA52840`); the image fits **inside the app region from upstream's linker script**, so it can't overwrite the SoftDevice, your saved config or the bootloader; the version string matches the tag; the SX1262 radio driver, the I2C scanner, and the BQ25798 driver are linked in. Reports flash usage. |
 | 4 | **OTA package check** | inline in workflow | The `-ota.zip` is a valid archive with a DFU `manifest.json`. |
 | 5 | *(optional)* **Hardware-in-the-loop** | inline in workflow | Flashes a real board over USB and checks it boots and reports the right version and hardware model. See below. |
 
@@ -576,7 +574,7 @@ python3 path/to/this-repo/scripts/apply_overlay.py . --build-id my-build
 bash bin/build-nrf52.sh seeed_xiao_nrf52840_kit_i2c
 ```
 
-Output goes to `release/`. Replace the tag with any
+On Windows run `apply_overlay.py` with `python -X utf8`. Output goes to `release/`. Replace the tag with any
 [upstream release](https://github.com/meshtastic/firmware/releases).
 
 ---
